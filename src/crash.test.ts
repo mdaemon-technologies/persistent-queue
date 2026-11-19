@@ -293,6 +293,9 @@ async function crashAndCheck(cfg: Config, commands: Command[], crashAt: number, 
           case 'release':
             if (leases.length > 0) {
               const [lease] = leases.splice(step.index % leases.length, 1);
+              // A release counts no failure: ProcessQueue forgets the item's attempts, as on a timeout
+              if (step.type === 'release')
+                expect_.attempts.delete(lease.item.id);
               pending.push(expect_.durable(() => (step.type === 'ack' ? lease.ack() : lease.release())));
             }
             break;
@@ -353,7 +356,11 @@ describe('a crash at any point', () => {
   test('keeps every resolved add, never brings back a durably finished item, and never lowers attempts', async () => {
     await fc.assert(
       fc.asyncProperty(config, fc.array(command, { maxLength: 40, size: 'max' }), crashPoint, outcome, crashAndCheck),
-      { numRuns: Number(process.env.CRASH_RUNS ?? 300) },
+      // CRASH_SEED and CRASH_PATH replay a counterexample fast-check reported
+      {
+        numRuns: Number(process.env.CRASH_RUNS ?? 300),
+        ...(process.env.CRASH_SEED && { seed: Number(process.env.CRASH_SEED), path: process.env.CRASH_PATH }),
+      },
     );
   }, 300000);
 });

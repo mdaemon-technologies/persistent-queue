@@ -1,7 +1,6 @@
 {
   "name": "@mdaemon/persistent-queue",
-  "version": "0.0.1",
-  "private": true,
+  "version": "0.1.0",
   "type": "module",
   "description": "A durable, single-process job queue for Node: ProcessQueue in memory, with a write-ahead log on disk and crash recovery",
   "main": "dist/persistentQueue.cjs",

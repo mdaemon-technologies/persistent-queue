@@ -1,0 +1,82 @@
+{
+  "name": "@mdaemon/persistent-queue",
+  "version": "0.0.1",
+  "private": true,
+  "type": "module",
+  "description": "A durable, single-process job queue for Node: ProcessQueue in memory, with a write-ahead log on disk and crash recovery",
+  "main": "dist/persistentQueue.cjs",
+  "module": "dist/persistentQueue.mjs",
+  "types": "dist/persistentQueue.d.ts",
+  "files": [
+    "dist",
+    "CHANGELOG.md"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "test": "npm run typecheck && vitest run --coverage",
+    "dev-test": "vitest",
+    "typecheck": "tsc -p tsconfig.json",
+    "lint": "eslint .",
+    "build": "vite build",
+    "dev": "vite build --watch",
+    "test:smoke": "node smoke/smoke.test.cjs && node smoke/smoke.test.mjs",
+    "pub": "npm run lint && npm run build && npm run test && npm publish"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/mdaemon-technologies/persistent-queue.git"
+  },
+  "keywords": [
+    "queue",
+    "persistent-queue",
+    "durable",
+    "job",
+    "worker",
+    "retry",
+    "dead-letter",
+    "write-ahead-log",
+    "crash-recovery",
+    "process-queue",
+    "typescript"
+  ],
+  "author": {
+    "name": "MDaemon Technologies, Ltd.",
+    "email": "jonathan.ehman@mdaemon.com",
+    "url": "https://www.mdaemon.com"
+  },
+  "license": "LGPL-2.1",
+  "engines": {
+    "node": ">=20"
+  },
+  "bugs": {
+    "url": "https://github.com/mdaemon-technologies/persistent-queue/issues"
+  },
+  "homepage": "https://github.com/mdaemon-technologies/persistent-queue#readme",
+  "exports": {
+    ".": {
+      "types": "./dist/persistentQueue.d.ts",
+      "import": "./dist/persistentQueue.mjs",
+      "require": "./dist/persistentQueue.cjs",
+      "default": "./dist/persistentQueue.mjs"
+    }
+  },
+  "dependencies": {
+    "@mdaemon/process-queue": "^3.1.0"
+  },
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "@stylistic/eslint-plugin": "^6.0.1",
+    "@types/node": "^22.20.5",
+    "@typescript/native": "npm:typescript@^7.0.2",
+    "@vitest/coverage-v8": "^5.1.1",
+    "eslint": "^10.15.0",
+    "fast-check": "^4.10.3",
+    "globals": "^17.14.0",
+    "typescript": "npm:@typescript/typescript6@^6.0.2",
+    "typescript-eslint": "^8.73.0",
+    "vite": "^8.3.8",
+    "vitest": "^5.1.1"
+  }
+}

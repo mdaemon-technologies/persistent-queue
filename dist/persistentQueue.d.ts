@@ -65,13 +65,15 @@ export declare class PersistentQueue<T extends Item> {
     private compacting?;
     private compactionScheduled;
     private compactionBackoff;
-    /** No automatic compaction before this time, after one failed */
-    private compactAfter;
+    /** Tries an automatic compaction again, after one failed; none starts meanwhile */
+    private compactionRetry?;
     /** The disk failure that stopped the queue, if one did */
     private failure?;
-    /** Rejects when the queue fails or starts closing, ending every onIdle() wait */
-    private readonly ended;
-    private end;
+    /**
+     * Rejects each pending onIdle() wait, when the queue fails or starts closing. One each, removed
+     * as its wait ends: a promise that settles only then would keep a reaction for every call.
+     */
+    private readonly idleWaits;
     /** Checks for runs past processingTimeout */
     private timer?;
     private recording;
@@ -86,10 +88,24 @@ export declare class PersistentQueue<T extends Item> {
     private readonly leases;
     /** Ids being released: their ack is neither recorded nor reported as done */
     private readonly releasing;
+    /** The 'paused' or 'resumed' that the queue's own pause or resume is emitting, which no user handler sees */
+    private quietEvent?;
+    /** Counts pause() calls, so a release can tell that a listener paused the queue meanwhile */
+    private pauses;
+    /** Set while a release holds the queue paused, with the pause() count then */
+    private hold?;
     /** Counts clear() calls, so a take can tell that a listener cleared what it took */
     private clears;
+    /** The clear() count when each item was last taken: a take leases only what no clear has released since */
+    private readonly takenAt;
     /** User worker runs, including the time each waits for its take to reach the disk */
     private readonly running;
+    /** Expired ids whose delete record was written early, before an 'expired' listener's put of the id; their own is skipped */
+    private readonly deletedEarly;
+    /** The item queueStored is queueing, and its JSON, for its put record; only during that call */
+    private pendingPut?;
+    /** The newest journal promise watched for a failure */
+    private watched?;
     private constructor();
     /**
      * Opens a queue directory, making it if needed, and recovers the queue it holds. Processing
@@ -106,6 +122,7 @@ export declare class PersistentQueue<T extends Item> {
     /**
      * Adds an item, or updates the queued item with its id. Resolves once the change is on disk.
      * @returns False if the id is in process or awaiting a retry, or the queue is full with 'drop-newest'
+     * (or with 'drop-oldest', when only items awaiting a retry fill it)
      * @throws {TypeError} If the item can't be stored as JSON with a valid id
      * @throws {Error} If the queue is full with 'reject'
      */
@@ -142,6 +159,14 @@ export declare class PersistentQueue<T extends Item> {
      * @throws {RangeError} If count isn't an integer >= 0
      */
     takeMany(count: number): Promise<Lease<T>[]>;
+    /**
+     * Resumes the queue a release holds paused, unless a listener paused it since, or the queue
+     * failed or is closing, which pause it for good. A take() or takeMany() ends the hold early: no
+     * user code runs before the released item is back, so any such call comes after it.
+     */
+    private endHold;
+    /** Whether no clear() has released the item since it was taken */
+    private stillTaken;
     private lease;
     /** Copies of the queued items, in processing order */
     getQueue(): T[];
@@ -170,10 +195,17 @@ export declare class PersistentQueue<T extends Item> {
     private deliver;
     /**
      * What a release hides from the user's handlers: its item's done, and the moment ProcessQueue
-     * sees an empty, idle queue before the item is back
+     * sees an empty, idle queue before the item is back. A drop-oldest eviction hides that moment
+     * too, before the new item is in.
      */
     private hidden;
     private call;
+    /**
+     * Pauses or resumes the queue for the wrapper's own purposes: the event it emits first is hidden
+     * from the user's handlers. Only that one: resume() goes on to start workers, whose listeners may
+     * pause or resume the queue themselves.
+     */
+    private quietly;
     /** Calls the handlers of one of the queue's own events */
     private emit;
     /**
@@ -187,16 +219,24 @@ export declare class PersistentQueue<T extends Item> {
     /** Starts a compaction soon, outside ProcessQueue's event, if the journal has grown enough */
     private scheduleCompaction;
     /**
+     * Compacts, unless the queue stopped. One that fails is tried again on a timer, after a second,
+     * then after waits that double, up to a minute; the old journals hold everything meanwhile.
+     */
+    private autoCompact;
+    /**
      * Resolves when nothing is queued, in process or awaiting a retry. Rejects if the queue fails
      * or closes first, since a stopped queue may never become idle.
      */
     onIdle(): Promise<void>;
     private idle;
+    /** Rejects every pending onIdle() wait */
+    private end;
     /** Nothing queued, in process or awaiting a retry */
     private isIdle;
     /**
      * Stops taking new work, waits for running workers, saves a checkpoint and releases the lock.
-     * Every caller shares one promise.
+     * Every caller shares one promise. Until the workers settle, the queue's methods still work (a
+     * worker may add a follow-up item), except resume(), compact() and onIdle(); take() finds nothing.
      */
     close(): Promise<void>;
     private shutdown;
@@ -205,7 +245,12 @@ export declare class PersistentQueue<T extends Item> {
      * a record that couldn't be encoded is a failure the journal itself never sees.
      */
     private durable;
-    /** The wrapped worker: the user's runs only once the take is on disk, with a copy of the item */
+    /**
+     * The wrapped worker: the user's runs only once the take is on disk, with a copy of the item, and
+     * not at all if a clear() took the item away meanwhile. What it throws that isn't an Error becomes
+     * one here, as ProcessQueue would make it with Error(String(value)): String can throw, and
+     * ProcessQueue would then leave the item in process for good.
+     */
     private work;
     /**
      * Queues a released in-process item again: a timed-out one, or one a lease released. The inner
@@ -216,6 +261,21 @@ export declare class PersistentQueue<T extends Item> {
      * @returns The comparator's error, if it threw
      */
     private requeue;
+    /**
+     * Adds a checked item within maxSize, as overflowStrategy says
+     * @throws {Error} If the queue is full with 'reject', or the comparator throws
+     */
+    private addStored;
+    /**
+     * Queues a checked item, handing its JSON to the put record that queueing it writes. The record
+     * is written in ProcessQueue's 'added', before any user listener can change the item, and the
+     * JSON is forgotten when the call ends: a later put of the same object (released, or timed out)
+     * encodes it as it is then. A comparator sees the item before 'added', and could change it, so
+     * with one the record encodes the item whole.
+     */
+    private queueStored;
+    /** A record's line; the put of the item queueStored is queueing reuses its JSON, once */
+    private encode;
     private write;
     /**
      * Stops the queue for good after a disk failure: no user worker starts, every call rejects with
@@ -224,6 +284,11 @@ export declare class PersistentQueue<T extends Item> {
     private fail;
     /** Deletes the journals before the current generation, and a leftover checkpoint temp file */
     private deleteOldFiles;
+    /**
+     * Throws unless the queue is open, or close() is still waiting for running workers: they, and
+     * other callers meanwhile, may still use it, as a worker adding a follow-up job does.
+     * @param whileClosing - False for what would start work or wait for it: resume(), compact(), onIdle()
+     */
     private checkOpen;
 }
 export default PersistentQueue;

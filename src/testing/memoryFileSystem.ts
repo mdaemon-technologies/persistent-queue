@@ -11,17 +11,30 @@
 //   later datasync makes them durable.
 // - After crash(), every operation fails. restart() returns the disk as the next process sees it.
 import path from 'node:path';
-import type { FileHandle, FileSystem, OpenFlags } from '../internal/fileSystem.js';
+import { notRegularFile, type FileHandle, type FileStat, type FileSystem, type LinkStat, type OpenFlags, type ReadHandle } from '../internal/fileSystem.js';
 
 export type OperationName =
   | 'open' | 'write' | 'datasync' | 'truncate' | 'size' | 'close'
-  | 'readFile' | 'readdir' | 'mkdir' | 'rename' | 'unlink' | 'syncDir';
+  | 'openRead' | 'read' | 'stat' | 'lstat' | 'realpath' | 'readdir' | 'mkdir' | 'rename' | 'unlink' | 'syncDir';
+
+/**
+ * The fake also opens files as the queue no longer does, for its own tests of the crash model:
+ * 'a' appends, creating the file if it is missing, and 'w' writes from the start, creating or
+ * emptying the file. Both follow a link.
+ */
+export type FakeOpenFlags = OpenFlags | 'a' | 'w';
+
+/** A FileHandle, which can also report and change the file's length */
+export interface FakeHandle extends FileHandle {
+  truncate(length: number): Promise<void>;
+  size(): Promise<number>;
+}
 
 /** An operation about to run, as a fault sees it */
 export interface Operation {
   name: OperationName;
   path: string;
-  flags?: OpenFlags;
+  flags?: FakeOpenFlags;
   /** For rename */
   to?: string;
   /** For write */
@@ -73,7 +86,23 @@ export function fsError(code: string, syscall: string, file: string): Error {
   return Object.assign(new Error(`${code}: ${MESSAGES[code] ?? code}, ${syscall} '${file}'`), { code, syscall, path: file });
 }
 
-interface Inode {
+/** The permission bits and owner of a file or directory */
+export interface Attributes {
+  mode: number;
+  uid?: number;
+}
+
+/** What the fake models besides files and directories: a symbolic link, or a FIFO */
+type Special = { kind: 'symlink'; target: string; uid?: number } | { kind: 'fifo' };
+
+const FILE_MODE = 0o600;
+const DIRECTORY_MODE = 0o700;
+const S_IFREG = 0o100000;
+const S_IFLNK = 0o120000;
+const S_IFIFO = 0o10000;
+const S_IFDIR = 0o40000;
+
+interface Inode extends Attributes {
   data: Uint8Array;
   synced: Uint8Array;
   /** A datasync failed: as on Linux, the unwritten pages were marked clean, so no later sync helps */
@@ -109,6 +138,21 @@ export function zeroFilled(file: UnsyncedFile): Uint8Array {
   return data;
 }
 
+/**
+ * A crash outcome's `data` that keeps each file's new length and its unsynced bytes, but zeros
+ * the first fraction (0 to 1) of them: a disk or file system that doesn't order its writes kept
+ * a later page of a write and lost an earlier one. A truncated file keeps its synced bytes.
+ */
+export function lostStart(fraction: number): (file: UnsyncedFile) => Uint8Array {
+  return file => {
+    if (!extendsSynced(file))
+      return file.synced;
+    const data = Uint8Array.from(file.current);
+    data.fill(0, file.synced.length, file.synced.length + Math.floor((file.current.length - file.synced.length) * fraction));
+    return data;
+  };
+}
+
 interface Namespace {
   files: Map<string, Inode>;
   dirs: Set<string>;
@@ -131,6 +175,7 @@ const copyNamespace = (namespace: Namespace): Namespace =>
 
 export class MemoryFileSystem implements FileSystem {
   readonly platform: string;
+  readonly uid?: number;
   /** Operations started so far, including any that failed */
   operations = 0;
   crashed = false;
@@ -138,9 +183,15 @@ export class MemoryFileSystem implements FileSystem {
   private durable: Namespace = { files: new Map(), dirs: new Set() };
   private pending: PendingChange[] = [];
   private faults: Fault[] = [];
+  /** The modes and owners of directories; a file's are in its inode */
+  private directories = new Map<string, Attributes>();
+  /** Links and FIFOs, which only tests create; a crash doesn't affect them */
+  private specials = new Map<string, Special>();
 
-  constructor({ platform = 'linux' }: { platform?: string } = {}) {
+  /** `uid` is the user the fake runs as: 1000 by default, and none in win32 mode, as on Windows */
+  constructor({ platform = 'linux', uid }: { platform?: string; uid?: number } = {}) {
     this.platform = platform;
+    this.uid = uid ?? (platform === 'win32' ? undefined : 1000);
   }
 
   // --- Test controls ---
@@ -182,7 +233,9 @@ export class MemoryFileSystem implements FileSystem {
     };
     const chooseData = outcome.data ?? (file => file.synced);
 
-    const after = new MemoryFileSystem({ platform: this.platform });
+    const after = new MemoryFileSystem({ platform: this.platform, uid: this.uid });
+    after.directories = new Map(this.directories);
+    after.specials = new Map(this.specials);
     for (const dir of namespace.dirs) {
       if (reachable(dir))
         after.current.dirs.add(dir);
@@ -191,7 +244,7 @@ export class MemoryFileSystem implements FileSystem {
       if (!reachable(file))
         continue;
       const data = sameBytes(inode.data, inode.synced) ? inode.synced : chooseData({ path: file, synced: inode.synced, current: inode.data });
-      after.current.files.set(file, { data, synced: data });
+      after.current.files.set(file, { data, synced: data, mode: inode.mode, uid: inode.uid });
     }
     after.durable = copyNamespace(after.current);
     return after;
@@ -201,16 +254,46 @@ export class MemoryFileSystem implements FileSystem {
   seed(entry: string, content?: string | Uint8Array): void {
     const target = path.resolve(entry);
     const dir = content === undefined ? target : path.dirname(target);
-    for (let d = dir; !isRoot(d); d = path.dirname(d)) {
+    // Stops at a parent already made durably, which has its own parents
+    for (let d = dir; !isRoot(d) && !(this.current.dirs.has(d) && this.durable.dirs.has(d)); d = path.dirname(d)) {
       this.current.dirs.add(d);
       this.durable.dirs.add(d);
+      if (!this.directories.has(d))
+        this.directories.set(d, { mode: DIRECTORY_MODE, uid: this.uid });
     }
     if (content !== undefined) {
       const data = typeof content === 'string' ? Buffer.from(content) : content;
-      const inode = { data, synced: data };
+      const inode: Inode = { data, synced: data, mode: FILE_MODE, uid: this.uid };
       this.current.files.set(target, inode);
       this.durable.files.set(target, inode);
     }
+  }
+
+  /** Creates a symbolic link to `target`, and its parents; owned by `uid`, or the fake's user */
+  seedLink(entry: string, target: string, uid?: number): void {
+    this.seed(path.dirname(path.resolve(entry)));
+    this.specials.set(path.resolve(entry), { kind: 'symlink', target: path.resolve(target), uid });
+  }
+
+  /** Creates a FIFO, and its parents */
+  seedFifo(entry: string): void {
+    this.seed(path.dirname(path.resolve(entry)));
+    this.specials.set(path.resolve(entry), { kind: 'fifo' });
+  }
+
+  /** Changes a file's or directory's mode (permission bits only) or owner */
+  setAttributes(entry: string, change: Partial<Attributes>): void {
+    const target = path.resolve(entry);
+    const attributes = this.current.files.get(target) ?? this.directories.get(target);
+    if (!attributes)
+      throw fsError('ENOENT', 'chmod', target);
+    Object.assign(attributes, change);
+  }
+
+  /** A file's or directory's permission bits, or undefined if it doesn't exist; not an operation */
+  modeOf(entry: string): number | undefined {
+    const target = path.resolve(entry);
+    return (this.current.files.get(target) ?? (this.isDir(target) ? this.directories.get(target) : undefined))?.mode;
   }
 
   /** A file's current content as text, or undefined if it doesn't exist; not an operation */
@@ -221,11 +304,25 @@ export class MemoryFileSystem implements FileSystem {
 
   // --- FileSystem ---
 
-  async open(file: string, flags: OpenFlags): Promise<FileHandle> {
+  async open(file: string, flags: FakeOpenFlags): Promise<FakeHandle> {
     const target = path.resolve(file);
     this.begin({ name: 'open', path: target, flags });
+    return this.openResolved(target, flags);
+  }
+
+  private async openResolved(target: string, flags: FakeOpenFlags): Promise<FakeHandle> {
+    const special = this.specials.get(target);
+    // O_EXCL refuses any existing entry, and never follows a link
+    if (special && flags === 'wx')
+      throw fsError('EEXIST', 'open', target);
+    if (special?.kind === 'symlink')
+      return this.openResolved(special.target, flags);
+    // Opening a FIFO to write waits for a reader
+    if (special)
+      return new Promise<FakeHandle>(() => undefined);
+    // O_EXCL fails for any existing entry, a directory included
     if (this.isDir(target))
-      throw fsError('EISDIR', 'open', target);
+      throw fsError(flags === 'wx' ? 'EEXIST' : 'EISDIR', 'open', target);
     if (!this.isDir(path.dirname(target)))
       throw fsError('ENOENT', 'open', target);
     let inode = this.current.files.get(target);
@@ -234,7 +331,7 @@ export class MemoryFileSystem implements FileSystem {
     if (!inode && flags === 'r+')
       throw fsError('ENOENT', 'open', target);
     if (!inode) {
-      const created: Inode = { data: EMPTY, synced: EMPTY };
+      const created: Inode = { data: EMPTY, synced: EMPTY, mode: FILE_MODE, uid: this.uid };
       inode = created;
       const create = (namespace: Namespace) => { namespace.files.set(target, created); };
       create(this.current);
@@ -245,15 +342,66 @@ export class MemoryFileSystem implements FileSystem {
     return this.handle(target, inode, flags);
   }
 
-  async readFile(file: string): Promise<Uint8Array> {
+  async openRead(file: string): Promise<ReadHandle> {
     const target = path.resolve(file);
-    this.begin({ name: 'readFile', path: target });
-    if (this.isDir(target))
-      throw fsError('EISDIR', 'read', target);
+    this.begin({ name: 'openRead', path: target });
+    if (this.specials.has(target) || this.isDir(target))
+      throw notRegularFile(target);
     const inode = this.current.files.get(target);
     if (!inode)
       throw fsError('ENOENT', 'open', target);
-    return Uint8Array.from(inode.data);
+    let closed = false;
+    const use = (name: OperationName) => {
+      this.begin({ name, path: target });
+      if (closed)
+        throw fsError('EBADF', name, target);
+    };
+    return {
+      read: async (buffer, position) => {
+        use('read');
+        const bytes = inode.data.subarray(position, position + buffer.length);
+        buffer.set(bytes);
+        return bytes.length;
+      },
+      close: async () => {
+        use('close');
+        closed = true;
+      },
+    };
+  }
+
+  async stat(file: string): Promise<FileStat> {
+    const target = this.followLinks(path.resolve(file));
+    this.begin({ name: 'stat', path: target });
+    return this.attributesOf(target, 'stat');
+  }
+
+  async lstat(file: string): Promise<LinkStat> {
+    const target = path.resolve(file);
+    this.begin({ name: 'lstat', path: target });
+    const special = this.specials.get(target);
+    if (special?.kind === 'symlink')
+      return { isDirectory: false, isSymbolicLink: true, mode: S_IFLNK | 0o777, uid: special.uid ?? this.uid ?? 0 };
+    if (special)
+      return { isDirectory: false, isSymbolicLink: false, mode: S_IFIFO | FILE_MODE, uid: this.uid ?? 0 };
+    return { ...this.attributesOf(target, 'lstat'), isSymbolicLink: false };
+  }
+
+  private attributesOf(target: string, syscall: string): FileStat {
+    const inode = this.current.files.get(target);
+    const directory = this.isDir(target) ? (this.directories.get(target) ?? { mode: DIRECTORY_MODE }) : undefined;
+    const attributes = inode ?? directory;
+    if (!attributes)
+      throw fsError('ENOENT', syscall, target);
+    return { isDirectory: !inode, mode: (inode ? S_IFREG : S_IFDIR) | attributes.mode, uid: attributes.uid ?? this.uid ?? 0 };
+  }
+
+  async realpath(entry: string): Promise<string> {
+    const target = this.followLinks(path.resolve(entry));
+    this.begin({ name: 'realpath', path: target });
+    if (!this.isDir(target) && !this.current.files.has(target) && !this.specials.has(target))
+      throw fsError('ENOENT', 'realpath', target);
+    return target;
   }
 
   async readdir(dir: string): Promise<string[]> {
@@ -261,7 +409,7 @@ export class MemoryFileSystem implements FileSystem {
     this.begin({ name: 'readdir', path: target });
     if (!this.isDir(target))
       throw fsError('ENOENT', 'scandir', target);
-    return [...this.current.dirs, ...this.current.files.keys()]
+    return [...this.current.dirs, ...this.current.files.keys(), ...this.specials.keys()]
       .filter(entry => path.dirname(entry) === target)
       .map(entry => path.basename(entry));
   }
@@ -270,13 +418,17 @@ export class MemoryFileSystem implements FileSystem {
     const target = path.resolve(dir);
     this.begin({ name: 'mkdir', path: target });
     const missing: string[] = [];
-    for (let d = target; !this.isDir(d); d = path.dirname(d)) {
+    for (let d = target; !this.isDir(this.followLinks(d)); d = path.dirname(d)) {
       if (this.current.files.has(d))
         throw fsError('ENOTDIR', 'mkdir', target);
+      // A FIFO, or a link to nothing: not replaced, nor followed to make a directory
+      if (this.specials.has(d))
+        throw fsError(d === target ? 'EEXIST' : 'ENOTDIR', 'mkdir', target);
       missing.unshift(d);
     }
     for (const d of missing) {
       this.current.dirs.add(d);
+      this.directories.set(d, { mode: DIRECTORY_MODE, uid: this.uid });
       this.change(d, namespace => namespace.dirs.add(d));
     }
     return missing[0];
@@ -294,6 +446,8 @@ export class MemoryFileSystem implements FileSystem {
       throw fsError('ENOENT', 'rename', source);
     if (this.isDir(target))
       throw fsError('EISDIR', 'rename', target);
+    // A link or FIFO there is replaced, not written through (and, unlike files, not crash-modeled)
+    this.specials.delete(target);
     const move = (namespace: Namespace) => {
       namespace.files.delete(source);
       namespace.files.set(target, inode);
@@ -305,6 +459,8 @@ export class MemoryFileSystem implements FileSystem {
   async unlink(file: string): Promise<void> {
     const target = path.resolve(file);
     this.begin({ name: 'unlink', path: target });
+    if (this.specials.delete(target))
+      return;
     if (this.isDir(target))
       throw fsError('EISDIR', 'unlink', target);
     if (!this.current.files.has(target))
@@ -343,6 +499,14 @@ export class MemoryFileSystem implements FileSystem {
     return undefined;
   }
 
+  /** Where a chain of links ends; the fake follows a link only as the whole path */
+  private followLinks(entry: string): string {
+    let target = entry;
+    for (let special = this.specials.get(target); special?.kind === 'symlink'; special = this.specials.get(target))
+      target = special.target;
+    return target;
+  }
+
   private isDir(dir: string): boolean {
     return isRoot(dir) || this.current.dirs.has(dir);
   }
@@ -361,7 +525,7 @@ export class MemoryFileSystem implements FileSystem {
     });
   }
 
-  private handle(file: string, inode: Inode, flags: OpenFlags): FileHandle {
+  private handle(file: string, inode: Inode, flags: FakeOpenFlags): FakeHandle {
     let closed = false;
     let position = 0;
     const use = (name: OperationName, data?: Uint8Array) => {

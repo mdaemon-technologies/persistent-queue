@@ -128,3 +128,12 @@ export async function consumer(): Promise<void> {
     }
   }
 }
+
+export async function batching(): Promise<void> {
+  // Slow: an fsync per email
+  for (const email of batch)
+    await queue.add(email);
+
+  // Fast: the emails share their fsyncs
+  await queue.addMany(batch);
+}

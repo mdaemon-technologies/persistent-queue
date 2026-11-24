@@ -1,29 +1,24 @@
 // The journal: the write-ahead log of changes since the last checkpoint, one record line per change.
 import path from 'node:path';
-import { decodeRecords, encodeRecord, type Decoded } from './codec.js';
+import { encodeRecord } from './codec.js';
 import { closeQuietly, type FileHandle, type FileSystem } from './fileSystem.js';
+import { MAX_BATCH_BYTES, MAX_LINE_BYTES } from './format.js';
+import { LineReader, decodeRecords, type Decoded } from './lineReader.js';
 
 /**
- * Reads a journal's records. A torn write at the end is left out, and `validLength` stops
- * before it (so it is below `size`, the file's length); damage anywhere else throws CorruptionError.
+ * Reads a journal's records, a chunk at a time. A torn write at the end is left out, and
+ * `validLength` stops before it (so it is below `size`, the file's length): damage in the last
+ * line, or starting within MAX_BATCH_BYTES of the end, and everything after it. Damage anywhere
+ * else, a line longer than MAX_LINE_BYTES included, throws CorruptionError, and so does a journal
+ * that isn't a regular file.
  */
-export async function readJournal(fs: FileSystem, file: string): Promise<Decoded & { size: number }> {
-  const bytes = await fs.readFile(file);
-  return { ...decodeRecords(bytes, file), size: bytes.length };
-}
-
-interface Waiter {
-  resolve(): void;
-  reject(error: unknown): void;
-}
-
-/** Records waiting to be written to one journal file */
-interface Segment {
-  file: string;
-  chunks: Uint8Array[];
-  waiters: Waiter[];
-  /** Settles when the file is created; absent for the file open() opened */
-  created?: Waiter;
+export async function readJournal(fs: FileSystem, file: string): Promise<Decoded> {
+  const reader = await LineReader.open(fs, file);
+  try {
+    return await decodeRecords(reader, file, MAX_LINE_BYTES, MAX_BATCH_BYTES);
+  } finally {
+    await closeQuietly(reader);
+  }
 }
 
 /**
@@ -35,11 +30,40 @@ function handled<T>(promise: Promise<T>): Promise<T> {
   return promise;
 }
 
-const segment = (file: string, created?: Waiter): Segment => ({ file, chunks: [], waiters: [], created });
+/** A promise, already handled, and the means to settle it */
+interface Deferred {
+  promise: Promise<void>;
+  resolve(): void;
+  reject(error: unknown): void;
+}
+
+function deferred(): Deferred {
+  let settle!: Pick<Deferred, 'resolve' | 'reject'>;
+  const promise = handled(new Promise<void>((resolve, reject) => { settle = { resolve, reject }; }));
+  return { promise, ...settle };
+}
+
+/** Record lines that will share one write and one datasync, and the promise each of their appends returned */
+interface Batch {
+  chunks: Uint8Array[];
+  /** At most MAX_BATCH_BYTES, unless one line is longer */
+  bytes: number;
+  done: Deferred;
+}
+
+/** Records waiting to be written to one journal file */
+interface Segment {
+  file: string;
+  /** Oldest first; an append joins the newest, or starts one when the newest is full */
+  batches: Batch[];
+  /** Settles when the file is created; absent for the file open() opened */
+  created?: Deferred;
+}
 
 /**
  * Appends records to a journal with group commit: the records appended while a flush is running,
- * or in the same tick, share one write and one datasync. Any failure stops the writer for good.
+ * or in the same tick, share one write and one datasync, up to MAX_BATCH_BYTES of them. Any
+ * failure stops the writer for good.
  */
 export class JournalWriter {
   /** The file being written first; later ones are rotations waiting their turn */
@@ -49,39 +73,26 @@ export class JournalWriter {
   private closing?: Promise<void>;
   private failed = false;
   private error: unknown;
-  private fileBytes: number;
+  private fileBytes = 0;
   private fileRecords = 0;
   /** The newest append's promise */
   private last: Promise<void> = Promise.resolve();
 
-  private constructor(private readonly fs: FileSystem, private handle: FileHandle, file: string, size: number) {
-    this.segments = [segment(file)];
-    this.fileBytes = size;
+  private constructor(private readonly fs: FileSystem, private handle: FileHandle, file: string) {
+    this.segments = [{ file, batches: [] }];
   }
 
   /**
-   * Opens a journal for appending, creating it if it is missing, and syncs its directory so the
-   * file's name is durable before any record in it is acknowledged (on Windows, the first datasync
-   * makes it durable, as NTFS logs metadata changes in order). With `truncateTo` (readJournal's
-   * validLength), a torn tail is cut off, durably, first.
+   * Creates a journal, and syncs its directory so the file's name is durable before any record
+   * in it is acknowledged (on Windows, the first datasync makes it durable, as NTFS logs metadata
+   * changes in order). A journal is always new: if anything exists at `file`, a link included,
+   * this fails with EEXIST and leaves it alone.
    */
-  static async open(fs: FileSystem, file: string, { truncateTo }: { truncateTo?: number } = {}): Promise<JournalWriter> {
-    const handle = await fs.open(file, 'a');
+  static async open(fs: FileSystem, file: string): Promise<JournalWriter> {
+    const handle = await fs.open(file, 'wx');
     try {
-      let size = await handle.size();
-      if (truncateTo !== undefined && size > truncateTo) {
-        // An 'a' handle can't truncate on Windows. Appends through it still go to the new end.
-        const repair = await fs.open(file, 'r+');
-        try {
-          await repair.truncate(truncateTo);
-          await repair.datasync();
-        } finally {
-          await closeQuietly(repair);
-        }
-        size = truncateTo;
-      }
       await fs.syncDir(path.dirname(file));
-      return new JournalWriter(fs, handle, file, size);
+      return new JournalWriter(fs, handle, file);
     } catch (error) {
       await closeQuietly(handle);
       throw error;
@@ -108,23 +119,36 @@ export class JournalWriter {
    * value JSON cannot encode.
    */
   append(record: unknown): Promise<void> {
-    const line = encodeRecord(record);
+    return this.appendLine(encodeRecord(record));
+  }
+
+  /**
+   * Adds a record line, as encodeRecord or encodeJson made it. Resolves once it is on disk. The
+   * lines appended until the next flush starts share it, and so share one promise, as long as
+   * they fit in MAX_BATCH_BYTES; the next line starts another batch.
+   */
+  appendLine(line: Uint8Array): Promise<void> {
     const refused = this.refusal();
     if (refused)
       return refused;
-    const target = this.segments[this.segments.length - 1];
-    const done = new Promise<void>((resolve, reject) => target.waiters.push({ resolve, reject }));
-    target.chunks.push(line);
+    const { batches } = this.segments[this.segments.length - 1];
+    let batch = batches.at(-1);
+    if (!batch || batch.bytes + line.length > MAX_BATCH_BYTES) {
+      batch = { chunks: [], bytes: 0, done: deferred() };
+      batches.push(batch);
+    }
+    batch.chunks.push(line);
+    batch.bytes += line.length;
     this.fileBytes += line.length;
     this.fileRecords++;
     this.schedule();
-    this.last = handled(done);
+    this.last = batch.done.promise;
     return this.last;
   }
 
   /**
    * Resolves once every record appended so far is on disk; rejects with the failure that stopped
-   * the writer. Batches settle in order, so the last append's promise stands for all of them.
+   * the writer. Batches settle in order, so the last batch's promise stands for all of them.
    */
   sync(): Promise<void> {
     return this.failed ? handled(Promise.reject(this.error)) : this.last;
@@ -142,11 +166,12 @@ export class JournalWriter {
     const refused = this.refusal();
     if (refused)
       return refused;
-    const created = new Promise<void>((resolve, reject) => this.segments.push(segment(file, { resolve, reject })));
+    const created = deferred();
+    this.segments.push({ file, batches: [], created });
     this.fileBytes = 0;
     this.fileRecords = 0;
     this.schedule();
-    return handled(created);
+    return created.promise;
   }
 
   /** Writes what is pending, then closes the file. Rejects with the failure that stopped the writer, if one did. */
@@ -188,8 +213,9 @@ export class JournalWriter {
     try {
       while (!this.failed) {
         const [current, next] = this.segments;
-        if (current.chunks.length > 0) {
-          await this.flush(current);
+        const batch = current.batches.shift();
+        if (batch) {
+          await this.flush(batch);
         } else if (next) {
           await this.advance(next);
         } else {
@@ -201,19 +227,16 @@ export class JournalWriter {
     }
   }
 
-  /** Writes and syncs what is buffered for the current file */
-  private async flush(current: Segment): Promise<void> {
-    const { chunks, waiters } = current;
-    current.chunks = [];
-    current.waiters = [];
+  /** Writes and syncs the current file's oldest batch, which run() took off its list; later appends start the next one */
+  private async flush(batch: Batch): Promise<void> {
     try {
-      await this.handle.write(Buffer.concat(chunks));
+      await this.handle.write(Buffer.concat(batch.chunks));
       await this.handle.datasync();
     } catch (error) {
-      await this.fail(error, waiters);
+      await this.fail(error, batch.done);
       return;
     }
-    waiters.forEach(waiter => waiter.resolve());
+    batch.done.resolve();
   }
 
   /** Closes the finished file, then creates the next one and makes its name durable */
@@ -224,7 +247,7 @@ export class JournalWriter {
       this.handle = await this.fs.open(next.file, 'wx');
       await this.fs.syncDir(path.dirname(next.file));
     } catch (error) {
-      await this.fail(error, []);
+      await this.fail(error);
       return;
     }
     next.created?.resolve();
@@ -232,22 +255,21 @@ export class JournalWriter {
   }
 
   /**
-   * Stops the writer for good, rejecting everything pending. A failed datasync is never retried:
-   * the kernel may already have dropped the pages it couldn't write, so a later success would
-   * prove nothing.
+   * Stops the writer for good, rejecting everything pending: the batch being written, if any, then
+   * each file's waiting batches and creation, in order. A failed datasync is never retried: the
+   * kernel may already have dropped the pages it couldn't write, so a later success would prove
+   * nothing.
    */
-  private async fail(error: unknown, inFlight: Waiter[]): Promise<void> {
+  private async fail(error: unknown, inFlight?: Deferred): Promise<void> {
     this.failed = true;
     this.error = error;
-    const waiters = [...inFlight];
+    inFlight?.reject(error);
     for (const pending of this.segments) {
-      waiters.push(...pending.waiters);
-      if (pending.created)
-        waiters.push(pending.created);
-      pending.chunks = [];
-      pending.waiters = [];
+      for (const batch of pending.batches)
+        batch.done.reject(error);
+      pending.batches = [];
+      pending.created?.reject(error);
     }
-    waiters.forEach(waiter => waiter.reject(error));
     await closeQuietly(this.handle);
   }
 }

@@ -1,15 +1,18 @@
 // The record format shared by the journal and the checkpoint: one line per record,
 // `<crc32 of the JSON, 8 lowercase hex digits> <JSON>\n`.
 import { crc32 } from './crc32.js';
+import { MAX_LINE_BYTES } from './format.js';
 
-const NEWLINE = Buffer.from('\n');
 const LF = 0x0a;
 const SPACE = 0x20;
 const CRC_DIGITS = 8;
+/** Where the JSON starts: after the CRC and its space */
+const BODY = CRC_DIGITS + 1;
 
 /**
  * Encodes a value as one record line. Throws a TypeError for a value JSON cannot encode:
- * undefined, a function or symbol, a BigInt, or a cycle.
+ * undefined, a function or symbol, a BigInt, or a cycle; and for a line longer than
+ * MAX_LINE_BYTES, which every reader would take for damage.
  */
 export function encodeRecord(value: unknown): Buffer {
   let json: string | undefined;
@@ -20,8 +23,59 @@ export function encodeRecord(value: unknown): Buffer {
   }
   if (typeof json !== 'string')
     throw new TypeError(`Cannot encode ${typeof value} as JSON`);
-  const body = Buffer.from(json, 'utf8');
-  return Buffer.concat([Buffer.from(`${crc32(body).toString(16).padStart(8, '0')} `), body, NEWLINE]);
+  return encodeJson(json);
+}
+
+/**
+ * The record line of a value's JSON, as JSON.stringify wrote it (the caller vouches for that).
+ * Throws a TypeError for a line longer than MAX_LINE_BYTES.
+ */
+export function encodeJson(json: string): Buffer {
+  const length = Buffer.byteLength(json, 'utf8');
+  if (BODY + length + 1 > MAX_LINE_BYTES)
+    throw new TypeError(`Cannot encode the record: its line would be longer than ${MAX_LINE_BYTES} bytes`);
+  // One buffer for the whole line. Every byte of it is written below, so none of the memory it
+  // reuses can reach the disk.
+  const line = Buffer.allocUnsafe(BODY + length + 1);
+  line.write(json, BODY, 'utf8');
+  line.write(crc32(line.subarray(BODY, BODY + length)).toString(16).padStart(CRC_DIGITS, '0'), 0, 'latin1');
+  line[CRC_DIGITS] = SPACE;
+  line[BODY + length] = LF;
+  return line;
+}
+
+/**
+ * String(value), for any value: one String can't convert (an object with no prototype, or whose
+ * toString or Symbol.toPrimitive throws) is described as Object.prototype.toString does, or failing
+ * that, by its type.
+ */
+export function safeString(value: unknown): string {
+  try {
+    return String(value);
+  } catch {
+    try {
+      return Object.prototype.toString.call(value);
+    } catch {
+      // A revoked proxy, say
+      return `[${typeof value}]`;
+    }
+  }
+}
+
+/**
+ * A value from a damaged file, for an error message: its JSON, cut to 100 characters, or its type
+ * if JSON can't write it (nested too deeply for the stack, say)
+ */
+export function describeValue(value: unknown): string {
+  let json: string | undefined;
+  try {
+    json = JSON.stringify(value);
+  } catch {
+    // Described by its type below
+  }
+  if (json === undefined)
+    return Array.isArray(value) ? 'an array' : value === undefined ? 'undefined' : `a${typeof value === 'object' ? 'n' : ''} ${typeof value}`;
+  return json.length > 100 ? `${json.slice(0, 100)}...` : json;
 }
 
 /** Where in a file the damage is: a byte offset, or a record number counting from 0 */
@@ -48,40 +102,11 @@ export class CorruptionError extends Error {
   }
 }
 
-/** What decodeRecords found: the records, and the length of the bytes that hold them. */
-export interface Decoded {
-  records: unknown[];
-  /** Bytes after this are a torn write, to be cut off before appending */
-  validLength: number;
-}
+/** A decoded record line, or why it is damaged */
+export type Parsed = { ok: true; value: unknown } | { ok: false; reason: string };
 
-/**
- * Decodes record lines. A torn write at the end (a last line with no newline, or a damaged last
- * line) is left out, and validLength stops before it. A damaged line with anything after it
- * throws CorruptionError. `path` names the file in errors.
- */
-export function decodeRecords(bytes: Uint8Array, path: string): Decoded {
-  const records: unknown[] = [];
-  let offset = 0;
-  while (offset < bytes.length) {
-    const end = bytes.indexOf(LF, offset);
-    if (end === -1)
-      break;
-    const record = parseLine(bytes.subarray(offset, end));
-    if (!record.ok) {
-      if (end + 1 === bytes.length)
-        break;
-      throw new CorruptionError(path, record.reason, { offset });
-    }
-    records.push(record.value);
-    offset = end + 1;
-  }
-  return { records, validLength: offset };
-}
-
-type Parsed = { ok: true; value: unknown } | { ok: false; reason: string };
-
-function parseLine(line: Uint8Array): Parsed {
+/** Decodes one record line, without its newline */
+export function decodeLine(line: Uint8Array): Parsed {
   if (line.length <= CRC_DIGITS + 1 || line[CRC_DIGITS] !== SPACE)
     return { ok: false, reason: 'not a record line' };
   const digits = Buffer.from(line.subarray(0, CRC_DIGITS)).toString('latin1');

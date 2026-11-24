@@ -59,10 +59,27 @@ export type JournalRecord =
  | {
     op: 'clearDead';
 };
-/** As ProcessQueue's own check: a non-empty string, or a number other than NaN */
+/**
+ * The JSON of a put record, built around the item's JSON rather than encoding the item again: the
+ * same text as JSON.stringify of `{ op: 'put', item, at }`, the record recordEvents writes.
+ * @param itemJson - What JSON.stringify wrote for the item, or for a value the item was parsed from
+ */
+export declare function putJson(itemJson: string, at: number): string;
+/**
+ * A non-empty string, or a finite number. ProcessQueue also takes Infinity, but JSON can't write it
+ * (JSON.stringify writes null), so an id read as Infinity (JSON.parse reads 1e400 so) would be
+ * written back as no id at all.
+ */
 export declare const isItemID: (id: unknown) => id is ItemID;
 /** A plain object with a valid id */
 export declare const isItem: (value: unknown) => value is Item;
+/**
+ * Whether a value nests at most `max` levels deep, an object or array being one level. Iterative, so
+ * a value nested too deeply for the stack is measured too.
+ */
+export declare function nestsWithin(value: unknown, max: number): boolean;
+/** An item as read from disk: a plain object with a valid id, nested at most MAX_STORED_DEPTH levels */
+export declare const isStoredItem: (value: unknown) => value is Item;
 /**
  * Checks a decoded record's shape. Extra fields are ignored.
  * @throws {TypeError} For an unknown op or a malformed field
@@ -76,7 +93,8 @@ export declare function parseRecord(value: unknown): JournalRecord;
  * before it calls ProcessQueue, and `release` for a timed-out item it couldn't queue again. A
  * timeout writes nothing here: the wrapper's re-queue is recorded as a put, which stands for the
  * release too, so a torn write can't keep a release and lose the put.
- * @param write - Must not throw: ProcessQueue would report the error to onListenerError and go on
+ * @param write - Must not throw: ProcessQueue would report the error to onListenerError and go on.
+ * Its second argument is true for the delete record of an expired item.
  * @param now - The clock, which must agree with the one ProcessQueue uses for enqueue and retry times
  */
-export declare function recordEvents<T extends Item>(queue: ProcessQueue<T>, write: (record: JournalRecord) => void, now?: () => number): void;
+export declare function recordEvents<T extends Item>(queue: ProcessQueue<T>, write: (record: JournalRecord, expired?: boolean) => void, now?: () => number): void;

@@ -15,6 +15,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { killAndCheck } = require('./kill.cjs');
+const { threadLockCheck } = require('./threads.cjs');
 
 /**
  * Runs every check against the package's exports as one bundle provides them.
@@ -24,12 +25,14 @@ const { killAndCheck } = require('./kill.cjs');
  * @returns {Promise<void>} Settles once the checks have finished.
  */
 async function exercise(api, flavor) {
-  assert.equal(api.FORMAT_VERSION, 1, 'the on-disk format version');
+  assert.equal(api.FORMAT_VERSION, 2, 'the on-disk format version');
   assert.equal(api.default, api.PersistentQueue, 'the class is the default export and a named one');
   runtimeDependency();
   await roundTrip(api.PersistentQueue);
   // A process running this bundle, killed while adding, loses no add it reported
   await killAndCheck(api.PersistentQueue, flavor);
+  // A worker thread has this process's pid but its own globals; it must not share the directory
+  await threadLockCheck(api.PersistentQueue, flavor);
 }
 
 /**

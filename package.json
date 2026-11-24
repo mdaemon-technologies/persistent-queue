@@ -1,6 +1,6 @@
 {
   "name": "@mdaemon/persistent-queue",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "type": "module",
   "description": "A durable, single-process job queue for Node: ProcessQueue in memory, with a write-ahead log on disk and crash recovery",
   "main": "dist/persistentQueue.cjs",
@@ -20,8 +20,7 @@
     "lint": "eslint .",
     "build": "vite build",
     "dev": "vite build --watch",
-    "test:smoke": "node smoke/smoke.test.cjs && node smoke/smoke.test.mjs",
-    "pub": "npm run lint && npm run build && npm run test && npm publish"
+    "test:smoke": "node smoke/smoke.test.cjs && node smoke/smoke.test.mjs"
   },
   "repository": {
     "type": "git",
@@ -62,7 +61,7 @@
     }
   },
   "dependencies": {
-    "@mdaemon/process-queue": "^3.1.0"
+    "@mdaemon/process-queue": "^3.2.0"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",

@@ -1,22 +1,25 @@
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { MemoryFileSystem, tornWrite, zeroFilled, type CrashOutcome, type Operation } from '../testing/memoryFileSystem';
+import { MemoryFileSystem, lostStart, tornWrite, zeroFilled, type CrashOutcome, type Operation } from '../testing/memoryFileSystem';
 import { CorruptionError, encodeRecord } from './codec';
 import { nodeFileSystem } from './fileSystem';
+import { MAX_BATCH_BYTES, MAX_LINE_BYTES } from './format';
 import { JournalWriter, readJournal } from './journal';
+import { settle } from '../testHelpers';
 
 const dir = resolve('/queue');
 const journal = join(dir, 'journal.0.log');
 const lines = (...records: unknown[]) => Buffer.concat(records.map(encodeRecord));
 
-/** What a crash may leave: nothing unsynced, unsynced metadata, all of the unsynced data, part of it, or zeros */
+/** What a crash may leave: nothing unsynced, unsynced metadata, all of the unsynced data, part of it, zeros, or its end only */
 const crashOutcomes: CrashOutcome[] = [
   {},
   { metadata: Infinity },
   { metadata: Infinity, data: tornWrite(1) },
   { metadata: Infinity, data: tornWrite(0.5) },
   { metadata: Infinity, data: zeroFilled },
+  { metadata: Infinity, data: lostStart(0.5) },
 ];
 
 function setup(platform?: string) {
@@ -47,9 +50,38 @@ describe('readJournal', () => {
 
   test('throws CorruptionError, naming the file, for damage in the middle', async () => {
     const fs = new MemoryFileSystem();
-    fs.seed(journal, Buffer.concat([Buffer.from('bad\n'), lines(1)]));
+    fs.seed(journal, Buffer.concat([Buffer.from('bad\n'), lines(1, 'x'.repeat(MAX_BATCH_BYTES))]));
     await expect(readJournal(fs, journal)).rejects.toThrow(CorruptionError);
     await expect(readJournal(fs, journal)).rejects.toThrow(journal);
+  });
+
+  // Read a chunk at a time, so a planted or damaged file can't fill the memory with one line
+  test('a line longer than any record before another record is damage', async () => {
+    const fs = new MemoryFileSystem();
+    fs.seed(journal, Buffer.concat([lines(1), Buffer.alloc(MAX_LINE_BYTES + 1, 0x61), Buffer.from('\n'), lines(2)]));
+    await expect(readJournal(fs, journal)).rejects.toThrow(`longer than ${MAX_LINE_BYTES} bytes`);
+  });
+
+  // A crash can lose an earlier part of the batch being written and keep a later one, when the
+  // disk or file system doesn't order the writes: nothing in that batch was acknowledged
+  test('leaves out damage within MAX_BATCH_BYTES of the end, with what follows it', async () => {
+    const fs = new MemoryFileSystem();
+    const torn = Buffer.concat([Buffer.alloc(20), lines(2, 3), lines(4).subarray(0, 5)]);
+    fs.seed(journal, Buffer.concat([lines(1), torn]));
+    expect(await readJournal(fs, journal)).toEqual({ records: [1], validLength: lines(1).length, size: lines(1).length + torn.length });
+  });
+
+  test('throws CorruptionError for damage further than MAX_BATCH_BYTES from the end', async () => {
+    const fs = new MemoryFileSystem();
+    const after = lines(...Array.from({ length: 20 }, (_, n) => ({ n, pad: 'x'.repeat(64 * 1024) })));
+    fs.seed(journal, Buffer.concat([lines(1), Buffer.from('bad\n'), after]));
+    await expect(readJournal(fs, journal)).rejects.toMatchObject({ code: 'ECORRUPT', offset: lines(1).length });
+  });
+
+  test('a journal that is not a regular file is damage', async () => {
+    const fs = new MemoryFileSystem();
+    fs.seedFifo(journal);
+    await expect(readJournal(fs, journal)).rejects.toMatchObject({ code: 'ECORRUPT', path: journal });
   });
 });
 
@@ -58,43 +90,22 @@ describe('JournalWriter', () => {
     test('creates the file and syncs the directory, so its name survives a crash', async () => {
       const { fs, log } = setup();
       const writer = await JournalWriter.open(fs, journal);
-      expect(log).toEqual(['open', 'size', 'syncDir']);
+      expect(log).toEqual(['open', 'syncDir']);
       expect(fs.restart().contents(journal)).toBe('');
       await writer.close();
     });
 
-    // An 'a' handle can't truncate on Windows, so the cut goes through 'r+', and is synced before
-    // anything is appended after it
-    test.each(['linux', 'win32'])('on %s, cuts a torn tail off first when given truncateTo', async platform => {
-      const { fs, log } = setup(platform);
-      const torn = Buffer.concat([lines(1), Buffer.from('12345678 {"to')]);
-      fs.seed(journal, torn);
-      const { validLength } = await readJournal(fs, journal);
-      log.length = 0;
-      const writer = await JournalWriter.open(fs, journal, { truncateTo: validLength });
-      expect(log).toEqual(['open', 'size', 'open', 'truncate', 'datasync', 'close', 'syncDir']);
-      await writer.append(2);
-
-      expect(fs.contents(journal)).toBe(lines(1, 2).toString());
-      await writer.close();
-    });
-
-    test('does not reopen the file when nothing needs cutting', async () => {
-      const { fs, log } = setup();
-      fs.seed(journal, lines(1));
-      log.length = 0;
-      const writer = await JournalWriter.open(fs, journal, { truncateTo: lines(1).length });
-      expect(log).toEqual(['open', 'size', 'syncDir']);
-      await writer.close();
-    });
-
-    test('appends after the records already there', async () => {
+    // A journal is only ever new: a file already there, or a link planted there, is not written
+    test('fails with EEXIST for a file that exists, a link included, and leaves it alone', async () => {
       const { fs } = setup();
       fs.seed(journal, lines(1));
-      const writer = await JournalWriter.open(fs, journal);
-      await writer.append(2);
-      expect(await records(fs)).toEqual([1, 2]);
-      await writer.close();
+      await expect(JournalWriter.open(fs, journal)).rejects.toMatchObject({ code: 'EEXIST' });
+      expect(fs.contents(journal)).toBe(lines(1).toString());
+      const target = join(dir, 'target');
+      fs.seed(target, 'mine');
+      fs.seedLink(join(dir, 'journal.1.log'), target);
+      await expect(JournalWriter.open(fs, join(dir, 'journal.1.log'))).rejects.toMatchObject({ code: 'EEXIST' });
+      expect(fs.contents(target)).toBe('mine');
     });
   });
 
@@ -118,6 +129,46 @@ describe('JournalWriter', () => {
 
       expect(log).toEqual(['write 3', 'datasync']);
       expect(await records(fs)).toEqual([1, 2, 3]);
+      await writer.close();
+    });
+
+    // Only the batch being written can be torn by a crash, so recovery takes damage within
+    // MAX_BATCH_BYTES of the end for a torn write
+    test('writes and datasyncs at most MAX_BATCH_BYTES of records at a time', async () => {
+      const { fs, log } = setup();
+      const writer = await JournalWriter.open(fs, journal);
+      log.length = 0;
+      // About 300 KiB each: three fit in a batch, four don't
+      const big = (n: number) => ({ n, pad: 'x'.repeat(300 * 1024) });
+      const appended = [1, 2, 3, 4, 5, 6, 7].map(n => writer.append(big(n)));
+      expect(writer.sync()).toBe(appended[6]);
+      await Promise.all(appended);
+
+      expect(log).toEqual(['write 3', 'datasync', 'write 3', 'datasync', 'write 1', 'datasync']);
+      expect((await records(fs)).map(record => (record as { n: number }).n)).toEqual([1, 2, 3, 4, 5, 6, 7]);
+      await writer.close();
+    });
+
+    test('writes a record longer than MAX_BATCH_BYTES on its own', async () => {
+      const { fs, log } = setup();
+      const writer = await JournalWriter.open(fs, journal);
+      log.length = 0;
+      await Promise.all([writer.append(1), writer.append('x'.repeat(MAX_BATCH_BYTES)), writer.append(2), writer.append(3)]);
+
+      expect(log).toEqual(['write 1', 'datasync', 'write 1', 'datasync', 'write 2', 'datasync']);
+      expect(await records(fs)).toEqual([1, 'x'.repeat(MAX_BATCH_BYTES), 2, 3]);
+      await writer.close();
+    });
+
+    // A promise for the batch, not one per record: an addMany of many items makes a few, not many
+    test('the records appended in one tick share one promise', async () => {
+      const { fs } = setup();
+      const writer = await JournalWriter.open(fs, journal);
+      const first = writer.append(1);
+      expect(writer.append(2)).toBe(first);
+      expect(writer.sync()).toBe(first);
+      await first;
+      expect(writer.append(3)).not.toBe(first);
       await writer.close();
     });
 
@@ -178,16 +229,22 @@ describe('JournalWriter on node:fs', () => {
     rmSync(tmp, { recursive: true, force: true });
   });
 
-  test('repairs a torn tail, appends, and reads back', async () => {
+  test('creates a journal, appends, and reads back', async () => {
     const file = join(tmp, 'journal.0.log');
-    writeFileSync(file, Buffer.concat([lines(1, 2), Buffer.from('0000')]));
-    const { validLength } = await readJournal(nodeFileSystem, file);
-    const writer = await JournalWriter.open(nodeFileSystem, file, { truncateTo: validLength });
+    const writer = await JournalWriter.open(nodeFileSystem, file);
     await Promise.all([writer.append(3), writer.append(4)]);
     await writer.append(5);
     await writer.close();
 
-    expect(readFileSync(file)).toEqual(lines(1, 2, 3, 4, 5));
+    expect(readFileSync(file)).toEqual(lines(3, 4, 5));
+    expect((await readJournal(nodeFileSystem, file)).records).toEqual([3, 4, 5]);
+  });
+
+  test('refuses a journal that exists', async () => {
+    const file = join(tmp, 'journal.0.log');
+    writeFileSync(file, lines(1));
+    await expect(JournalWriter.open(nodeFileSystem, file)).rejects.toMatchObject({ code: 'EEXIST' });
+    expect(readFileSync(file)).toEqual(lines(1));
   });
 });
 
@@ -235,8 +292,8 @@ describe('JournalWriter failures', () => {
     expect(log).toEqual(['write 1', 'close']);
   });
 
-  // A disk that fills up mid-write leaves part of a line: a torn tail for the next open to cut
-  test('a partial write leaves a torn tail that the next open repairs', async () => {
+  // A disk that fills up mid-write leaves part of a line: a torn tail for the next open to leave out
+  test('a partial write leaves a torn tail that the next read leaves out', async () => {
     const { fs } = setup();
     const writer = await JournalWriter.open(fs, journal);
     await writer.append(1);
@@ -245,12 +302,9 @@ describe('JournalWriter failures', () => {
     await expect(writer.append(2)).rejects.toBe(enospc);
     remove();
 
-    const { records: found, validLength } = await readJournal(fs, journal);
+    const { records: found, validLength, size } = await readJournal(fs, journal);
     expect(found).toEqual([1]);
-    const reopened = await JournalWriter.open(fs, journal, { truncateTo: validLength });
-    await reopened.append(3);
-    expect(await records(fs)).toEqual([1, 3]);
-    await reopened.close();
+    expect([validLength, size]).toEqual([lines(1).length, lines(1).length + 5]);
   });
 
   // Records come from event listeners that may not await them; a failure must not crash the process
@@ -271,14 +325,37 @@ describe('JournalWriter failures', () => {
     expect(unhandled).not.toHaveBeenCalled();
   });
 
-  test.each(['size', 'syncDir', 'truncate'])('open closes what it opened and rethrows when %s fails', async name => {
+  test('open closes what it opened and rethrows when the directory sync fails', async () => {
     const { fs, log } = setup();
-    fs.seed(journal, 'torn');
     const error = eio();
-    fs.inject(operation => (operation.name === name ? error : undefined));
+    fs.inject(operation => (operation.name === 'syncDir' ? error : undefined));
     log.length = 0;
-    await expect(JournalWriter.open(fs, journal, { truncateTo: 0 })).rejects.toBe(error);
+    await expect(JournalWriter.open(fs, journal)).rejects.toBe(error);
     expect(log.filter(entry => entry === 'open').length).toBe(log.filter(entry => entry === 'close').length);
+  });
+});
+
+describe('JournalWriter failures with many appends pending', () => {
+  // Spread into one call, as many arguments as waiters overflowed the stack, and none settled
+  test('a failed write rejects 200,000 appends made in one tick', async () => {
+    const { fs } = setup();
+    // Holds the first write, so the appends wait behind it
+    let open!: () => void;
+    const gate = new Promise<void>(resolve => { open = resolve; });
+    const gated = Object.create(fs) as MemoryFileSystem;
+    gated.open = async (file, flags) => {
+      const handle = await fs.open(file, flags);
+      return { ...handle, write: async data => { await gate; return handle.write(data); } };
+    };
+    const writer = await JournalWriter.open(gated, journal);
+    const first = writer.append('first');
+    await settle();
+    const error = Object.assign(new Error('EIO: i/o error'), { code: 'EIO' });
+    fs.inject(operation => (operation.name === 'write' ? error : undefined));
+    const appends = [first, ...Array.from({ length: 200_000 }, (_, n) => writer.append(n))];
+    open();
+    const results = await Promise.allSettled(appends);
+    expect(results.every(result => result.status === 'rejected' && result.reason === error)).toBe(true);
   });
 });
 
@@ -436,14 +513,13 @@ describe('JournalWriter.rotate', () => {
 });
 
 describe('JournalWriter counters', () => {
-  test('bytes counts the file, from its size at open; records counts appends; both restart on rotate', async () => {
+  test('bytes counts the file, from empty at open; records counts appends; both restart on rotate', async () => {
     const { fs } = setup();
-    fs.seed(journal, Buffer.concat([lines('a'), Buffer.from('torn')]));
-    const writer = await JournalWriter.open(fs, journal, { truncateTo: lines('a').length });
-    expect(writer.bytes).toBe(lines('a').length);
+    const writer = await JournalWriter.open(fs, journal);
+    expect(writer.bytes).toBe(0);
     expect(writer.records).toBe(0);
     writer.append('b');
-    expect(writer.bytes).toBe(lines('a', 'b').length);
+    expect(writer.bytes).toBe(lines('b').length);
     expect(writer.records).toBe(1);
 
     writer.rotate(join(dir, 'journal.1.log'));

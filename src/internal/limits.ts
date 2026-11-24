@@ -6,21 +6,47 @@ import type ProcessQueue from '@mdaemon/process-queue';
 import type { Item, ItemID, OverflowStrategy, Snapshot } from '@mdaemon/process-queue';
 import type { JournalRecord } from './records.js';
 
-export interface LimitOptions {
+export interface LimitOptions<T extends Item = Item> {
   maxSize: number;
   overflowStrategy: OverflowStrategy;
   emplace: boolean;
-  comparator?: unknown;
+  comparator?: (a: T, b: T) => number;
 }
 
 export class QueueLimits<T extends Item> {
   /** Ids awaiting a retry; one that is queued or in process has since fired, and is dropped when seen */
   private readonly awaiting = new Set<ItemID>();
-  /** When each queued item arrived, for drop-oldest */
-  private readonly arrivals = new Map<ItemID, number>();
-  private nextArrival = 0;
+  /**
+   * Queued ids in the order they arrived, the earliest first, for drop-oldest. The records that
+   * take an id out of the queue (take, delete, dead, clear) remove it, but not at once for every
+   * one: ProcessQueue takes all expired items out, then emits 'expired' for each, so a listener
+   * can see ids here that are gone. The queued ids not here are retries that re-entered with no
+   * record.
+   */
+  private readonly arrivals = new Set<ItemID>();
+  /**
+   * Ids oldest() found gone from the queue with their records still to come: expired items, as
+   * ProcessQueue takes every expired item out, then emits 'expired' for each
+   */
+  private readonly gone = new Set<ItemID>();
+  /** A retry was seen back in the queue or in process, with no record: it may have no arrival */
+  private refired = false;
+  /**
+   * The ids of the items admit() is evicting for, which aren't queued yet. They count as queued, so
+   * an add by a 'removed' listener finds the queue full, as it would in ProcessQueue, which emits
+   * 'removed' once the new item is in; and one of the same id finds room, as an update would.
+   */
+  private readonly incoming: ItemID[] = [];
 
-  constructor(private readonly queue: ProcessQueue<T>, private readonly options: LimitOptions) {}
+  constructor(private readonly queue: ProcessQueue<T>, private readonly options: LimitOptions<T>) {}
+
+  /**
+   * Whether admit() is evicting for an item not yet queued. ProcessQueue evicts once the new item
+   * is in, so the queue is neither empty nor idle meanwhile, whatever it emits.
+   */
+  get evicting(): boolean {
+    return this.incoming.length > 0;
+  }
 
   /**
    * Sets the state a recovered snapshot implies, as ProcessQueue.deserialize's restore does with a
@@ -56,15 +82,24 @@ export class QueueLimits<T extends Item> {
         record.ids.forEach(id => this.leave(id));
         break;
       case 'delete':
-        this.leave(record.id);
+        // An expired item's, though a listener queued its id again in the meantime: the item queued
+        // now has arrived since
+        if (!(this.queue.has(record.id) || this.queue.isProcessing(record.id)))
+          this.leave(record.id);
         break;
       case 'dead':
         this.leave(record.item.id);
         break;
-      case 'clear':
+      case 'clear': {
+        // Written before the queue is cleared: the ids no longer queued then are expired items whose
+        // delete records are still to come, which a listener may queue again meanwhile
+        const pending = [...this.arrivals, ...this.gone].filter(id => !this.queue.has(id) && !this.queue.isProcessing(id));
         this.awaiting.clear();
         this.arrivals.clear();
+        this.gone.clear();
+        pending.forEach(id => this.gone.add(id));
         break;
+      }
     }
   }
 
@@ -73,10 +108,16 @@ export class QueueLimits<T extends Item> {
    * for 'reject', returns false for 'drop-newest', and for 'drop-oldest' removes the oldest queued
    * item first (or returns false if only retries fill the queue). An id in process or awaiting a
    * retry, and an update, are left to queueItem, which never overflows on them.
+   * @throws Whatever the comparator throws, before anything is evicted
    */
   admit(item: T): boolean {
+    // `awaiting` may still hold retries that have since re-entered, never too few: under the limit
+    // by this count, there is room, and neither the lookups below nor count()'s pass over every
+    // retry is needed
+    if (this.queue.length() + this.awaiting.size + this.incoming.length < this.options.maxSize)
+      return true;
     const { id } = item;
-    if (this.queue.isProcessing(id) || this.isAwaiting(id) || this.queue.has(id))
+    if (this.incoming.includes(id) || this.queue.isProcessing(id) || this.isAwaiting(id) || this.queue.has(id))
       return true;
     if (this.count() < this.options.maxSize)
       return true;
@@ -89,16 +130,37 @@ export class QueueLimits<T extends Item> {
         const oldest = this.oldest();
         if (oldest === undefined)
           return false;
-        this.queue.removeFromQueue(oldest);
+        this.place(item, oldest);
+        this.incoming.push(id);
+        try {
+          this.queue.removeFromQueue(oldest);
+        } finally {
+          this.incoming.pop();
+        }
         return true;
       }
     }
   }
 
-  /** Queued items plus those awaiting a retry, which hold their places */
+  /**
+   * Runs the comparator over the queue as ProcessQueue's queueItem will to place the item, passing
+   * over the item to be evicted. ProcessQueue places an item before it evicts, so a comparator that
+   * throws leaves the queue as it was; here, too, it throws before anything is evicted.
+   */
+  private place(item: T, evicting: ItemID): void {
+    const { comparator } = this.options;
+    if (!comparator)
+      return;
+    for (const other of this.queue) {
+      if (other.id !== evicting && comparator(item, other as T) < 0)
+        return;
+    }
+  }
+
+  /** Queued items plus those awaiting a retry, which hold their places, and those being admitted */
   private count(): number {
     this.awaiting.forEach(id => this.isAwaiting(id));
-    return this.queue.length() + this.awaiting.size;
+    return this.queue.length() + this.awaiting.size + this.incoming.length;
   }
 
   private isAwaiting(id: ItemID): boolean {
@@ -107,6 +169,7 @@ export class QueueLimits<T extends Item> {
     // Its timer fired: it is queued (or taken) again
     if (this.queue.has(id) || this.queue.isProcessing(id)) {
       this.awaiting.delete(id);
+      this.refired = true;
       return false;
     }
     return true;
@@ -114,29 +177,48 @@ export class QueueLimits<T extends Item> {
 
   /**
    * The earliest-arrived queued item. A retry that re-entered the queue with no record has no
-   * known arrival, so it arrives now, as the newest.
+   * known arrival, so it arrives now, as the newest. Finding those takes a scan of the queue, done
+   * only after count() saw such a retry (every one awaiting is checked before an eviction), not
+   * for every eviction.
    */
   private oldest(): ItemID | undefined {
-    let oldest: ItemID | undefined;
-    let earliest = Infinity;
-    for (const { id } of this.queue.getQueue()) {
-      if (!this.arrivals.has(id))
-        this.arrive(id);
-      const arrival = this.arrivals.get(id)!;
-      if (arrival < earliest) {
-        earliest = arrival;
-        oldest = id;
+    // Both checks, as a scan that finds nothing to do changes nothing: the size alone can't tell,
+    // since a gone id still here makes up for a retry missing
+    if (this.refired || this.arrivals.size < this.queue.length()) {
+      this.refired = false;
+      for (const { id } of this.queue.getQueue()) {
+        if (!this.arrivals.has(id))
+          this.arrive(id);
       }
     }
-    return oldest;
+    for (const id of this.arrivals) {
+      if (this.queue.has(id))
+        return id;
+      // Gone, and its record not yet seen (an expired item): no longer queued, so never oldest
+      this.arrivals.delete(id);
+      this.gone.add(id);
+    }
+    return undefined;
   }
 
+  /**
+   * Whether the id left the queue, but the record of that is still to come: an item that expired
+   * with the one a listener is handling 'expired' for
+   */
+  removalPending(id: ItemID): boolean {
+    return (this.arrivals.has(id) || this.gone.has(id)) && !this.queue.has(id) && !this.queue.isProcessing(id);
+  }
+
+  /** The id arrives now: the newest */
   private arrive(id: ItemID): void {
-    this.arrivals.set(id, this.nextArrival++);
+    this.gone.delete(id);
+    this.arrivals.delete(id);
+    this.arrivals.add(id);
   }
 
   private leave(id: ItemID): void {
     this.awaiting.delete(id);
     this.arrivals.delete(id);
+    this.gone.delete(id);
   }
 }

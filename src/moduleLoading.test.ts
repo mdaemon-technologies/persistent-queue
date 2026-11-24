@@ -28,8 +28,8 @@ describe('Module Loading', () => {
 
     expect(Object.keys(required).sort()).toEqual(Object.keys(imported).sort());
     expect(Object.keys(required).sort()).toEqual(['FORMAT_VERSION', 'PersistentQueue', 'default']);
-    expect(required.FORMAT_VERSION).toBe(1);
-    expect(imported.FORMAT_VERSION).toBe(1);
+    expect(required.FORMAT_VERSION).toBe(2);
+    expect(imported.FORMAT_VERSION).toBe(2);
   });
 
   // The class is the default export and a named one; under require() the default is .default

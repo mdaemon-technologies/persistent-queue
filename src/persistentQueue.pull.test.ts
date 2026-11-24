@@ -1,7 +1,7 @@
 // The pull API: take() and takeMany() lease items, which callers ack() or release().
 import { join } from 'node:path';
 import { PersistentQueue } from './persistentQueue';
-import { MemoryFileSystem } from './testing/memoryFileSystem';
+import { MemoryFileSystem, fsError } from './testing/memoryFileSystem';
 import { QUEUE_DIR, controlledWorker, openQueue, settle, type Job } from './testHelpers';
 
 let fs: MemoryFileSystem;
@@ -424,5 +424,254 @@ describe('found in review', () => {
     expect(await after.add({ id: 3 })).toBe(true);
     expect(after.size()).toBe(2);
     await after.close();
+  });
+});
+
+describe('found in the second review', () => {
+  // ProcessQueue takes every expired item out, then emits 'expired' for each: the delete record of
+  // an item later in the batch came after a put an earlier event's listener made for its id
+  // The clear's record wiped which items had expired with their deletes still to come
+  test("an 'expired' listener's clear() then add of an id expiring with the item is kept through a crash", async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      const queue = await openPull(fs, { ttl: 1000 });
+      await queue.addMany([{ id: 'a' }, { id: 'b' }, { id: 'c' }]);
+      vi.advanceTimersByTime(5000);
+      const adds: Promise<unknown>[] = [];
+      queue.once('expired', () => {
+        adds.push(queue.clear());
+        for (const id of ['a', 'b', 'c'])
+          adds.push(queue.add({ id, n: 1 }));
+      });
+      const lease = await queue.take();
+      await Promise.all(adds);
+      const live = [lease?.item, ...queue.getQueue()];
+      expect(live.map(item => item?.id).sort()).toEqual(['a', 'b', 'c']);
+      fs.crash();
+      const after = await openPull(fs.restart(), { ttl: 1000 });
+      expect(after.getQueue()).toEqual(live);
+      await after.close();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  // In ProcessQueue the new item is in when 'removed' fires, so the listener's clear() clears it too
+  test("drop-oldest adds nothing when a 'removed' listener cleared the queue", async () => {
+    const queue = await openPull(fs, { maxSize: 2, overflowStrategy: 'drop-oldest' });
+    await queue.addMany([{ id: 1 }, { id: 2 }]);
+    let clearing: Promise<void> | undefined;
+    queue.once('removed', () => {
+      clearing = queue.clear();
+    });
+    const events: string[] = [];
+    queue.on('empty', () => events.push('empty'));
+    queue.on('drain', () => events.push('drain'));
+    expect(await queue.add({ id: 3 })).toBe(true);
+    await clearing;
+    expect(queue.getQueue()).toEqual([]);
+    // Hidden while the eviction ran, as ProcessQueue's new item would be in; the clear emptied it
+    expect(events).toEqual(['empty', 'drain']);
+    fs.crash();
+    const after = await openPull(fs.restart(), { maxSize: 2, overflowStrategy: 'drop-oldest' });
+    expect(after.getQueue()).toEqual([]);
+    await after.close();
+  });
+
+  const byId = (a: Job, b: Job) => String(a.id).localeCompare(String(b.id));
+  test.each([
+    ['', {}],
+    [' with emplace', { emplace: true }],
+    [' with a comparator', { comparator: byId }],
+  ])("an 'expired' listener's add of an id expiring with the item is kept through a crash%s", async (_, order) => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      const queue = await openPull(fs, { ttl: 1000, ...order });
+      await queue.addMany([{ id: 'a' }, { id: 'b' }, { id: 'c' }]);
+      vi.advanceTimersByTime(5000);
+      const adds: Promise<boolean>[] = [];
+      queue.once('expired', () => {
+        for (const id of ['a', 'b', 'c'])
+          adds.push(queue.add({ id, n: 1 }));
+      });
+      const lease = await queue.take();
+      expect(await Promise.all(adds)).toEqual([true, true, true]);
+      const live = [lease?.item, ...queue.getQueue()];
+      expect(live.map(item => item?.id).sort()).toEqual(['a', 'b', 'c']);
+      fs.crash();
+      const after = await openPull(fs.restart(), { ttl: 1000, ...order });
+      expect(after.getQueue()).toEqual(live);
+      await after.close();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  // ProcessQueue emits 'removed' once the new item is in, so the listener's add updates it
+  test("drop-oldest evicts once when a 'removed' listener adds the incoming id, and keeps the listener's version", async () => {
+    const queue = await openPull(fs, { maxSize: 3, overflowStrategy: 'drop-oldest' });
+    await queue.addMany([{ id: 1 }, { id: 2 }, { id: 3 }]);
+    const removed: unknown[] = [];
+    let adding: Promise<boolean> | undefined;
+    queue.on('removed', item => {
+      removed.push(item.id);
+      adding ??= queue.add({ id: 4, n: 1 });
+    });
+    expect(await queue.add({ id: 4 })).toBe(true);
+    expect(await adding).toBe(true);
+    expect(removed).toEqual([1]);
+    expect(queue.size()).toBe(3);
+    const items = queue.getQueue();
+    expect(items).toContainEqual({ id: 4, n: 1 });
+    fs.crash();
+    const after = await openPull(fs.restart(), { maxSize: 3, overflowStrategy: 'drop-oldest' });
+    expect(after.getQueue()).toEqual(items);
+    await after.close();
+  });
+
+  // ProcessQueue expires items before it takes one: a clear by an 'expired' listener came before the
+  // take, and the item then taken was left in process, with no lease to ack or release it
+  describe.each(['take', 'takeMany'] as const)("%s, after an 'expired' listener cleared and added", method => {
+    test('leases what it took', async () => {
+      vi.useFakeTimers({ toFake: ['Date'] });
+      try {
+        const queue = await openPull(fs, { ttl: 1000 });
+        await queue.add({ id: 'old' });
+        vi.advanceTimersByTime(5000);
+        queue.once('expired', () => {
+          void queue.clear();
+          void queue.add({ id: 'fresh' });
+        });
+        const leases = method === 'take' ? [await queue.take()] : await queue.takeMany(1);
+        expect(leases.map(lease => lease?.item)).toEqual([{ id: 'fresh' }]);
+        expect(await leases[0]!.ack()).toBe(true);
+        expect(queue.getInProcess()).toEqual([]);
+        await queue.close();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+  });
+
+  // With a worker, ProcessQueue's release starts the next item, and its listeners ran before the
+  // released item was back: the item was neither taken nor queued, and its put not yet written
+  describe("release() runs no listener before its item is back", () => {
+    /** A worker queue, concurrency 1, with X leased and Y waiting for X's slot */
+    async function leasedWithWaiting() {
+      const { runs, worker } = controlledWorker();
+      const queue = await openQueue(fs, { worker, concurrency: 1 });
+      await queue.add({ id: 'A' });
+      await settle();
+      await queue.addMany([{ id: 'Y' }, { id: 'X', n: 1 }]);
+      const lease = (await queue.take())!;
+      expect(lease.item.id).toBe('X');
+      runs.shift()!.resolve();
+      await settle();
+      expect([runs, queue.getQueue()]).toEqual([[], [{ id: 'Y' }]]);
+      return { queue, lease, runs };
+    }
+
+    test("a listener's compaction keeps the released item, even when the journal then fails", async () => {
+      const { queue, lease, runs } = await leasedWithWaiting();
+      let compacting: Promise<unknown> | undefined;
+      queue.once('processing', () => {
+        compacting = queue.compact().catch(error => error);
+      });
+      fs.inject(op => (op.name === 'write' && op.path.endsWith('journal.1.log') ? fsError('EIO', 'write', op.path) : undefined));
+      await lease.release().catch(() => undefined);
+      await compacting;
+      await settle();
+      runs.forEach(run => run.resolve());
+      await queue.close().catch(() => undefined);
+      const after = await openQueue(fs.restart(), { paused: true });
+      expect(after.getQueue().map(item => item.id).sort()).toEqual(['X', 'Y']);
+      await after.close();
+    });
+
+    test("a listener's clear() clears the released item too", async () => {
+      const { queue, lease, runs } = await leasedWithWaiting();
+      let cleared: Promise<void> | undefined;
+      queue.once('processing', () => {
+        cleared = queue.clear();
+      });
+      expect(await lease.release()).toBe(true);
+      await cleared;
+      expect([queue.getQueue(), queue.getInProcess()]).toEqual([[], []]);
+      runs.forEach(run => run.resolve());
+      await queue.close();
+    });
+
+    test('emits no paused or resumed of its own', async () => {
+      const { queue, lease, runs } = await leasedWithWaiting();
+      const events: string[] = [];
+      queue.on('paused', () => events.push('paused'));
+      queue.on('resumed', () => events.push('resumed'));
+      expect(await lease.release()).toBe(true);
+      expect(events).toEqual([]);
+      runs.forEach(run => run.resolve());
+      await queue.close();
+    });
+
+    // A taker driven by 'added' takes the released item as it comes back
+    test.each(['take', 'takeMany'] as const)("lets an 'added' listener %s the item as it comes back", async method => {
+      const queue = await openPull();
+      await queue.add({ id: 1 });
+      const lease = (await queue.take())!;
+      let taking: Promise<unknown> | undefined;
+      queue.once('added', () => {
+        taking = method === 'take' ? queue.take() : queue.takeMany(1).then(([first]) => first);
+      });
+      expect(await lease.release()).toBe(true);
+      const again = (await taking) as { item: unknown; ack(): Promise<boolean> } | undefined;
+      expect(again?.item).toEqual({ id: 1 });
+      expect(await again!.ack()).toBe(true);
+      expect([queue.getQueue(), queue.getInProcess()]).toEqual([[], []]);
+      await queue.close();
+    });
+
+    // Its own resume emits 'resumed' before it starts workers, whose listeners may resume too
+    test("hides only its own resumed: a 'processing' listener's resume() is seen", async () => {
+      const { queue, lease, runs } = await leasedWithWaiting();
+      const resumed = vi.fn();
+      queue.once('processing', () => {
+        queue.on('resumed', resumed);
+        queue.resume();
+      });
+      expect(await lease.release()).toBe(true);
+      expect(resumed).toHaveBeenCalledTimes(1);
+      runs.forEach(run => run.resolve());
+      await queue.close();
+    });
+
+    test("keeps a listener's pause(), and emits it", async () => {
+      const queue = await openPull();
+      await queue.add({ id: 1 });
+      const lease = (await queue.take())!;
+      const events: string[] = [];
+      queue.on('paused', () => events.push('paused'));
+      queue.on('resumed', () => events.push('resumed'));
+      queue.once('added', () => queue.pause());
+      expect(await lease.release()).toBe(true);
+      expect(events).toEqual(['paused']);
+      expect(await queue.take()).toBeUndefined();
+      queue.resume();
+      expect((await queue.take())?.item).toEqual({ id: 1 });
+      expect(events).toEqual(['paused', 'resumed']);
+      await queue.close();
+    });
+
+    test("a listener's add of the released id isn't overwritten by the release", async () => {
+      const { queue, lease, runs } = await leasedWithWaiting();
+      let adding: Promise<boolean> | undefined;
+      queue.once('processing', () => {
+        adding = queue.add({ id: 'X', n: 2 });
+      });
+      expect(await lease.release()).toBe(true);
+      // The released item is back first, and the worker took it: the add finds it in process
+      expect(await adding).toBe(false);
+      expect(queue.getInProcess()).toEqual([{ id: 'X', n: 1 }]);
+      runs.forEach(run => run.resolve());
+      await queue.close();
+    });
   });
 });

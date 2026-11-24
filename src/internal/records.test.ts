@@ -1,5 +1,29 @@
 import ProcessQueue from '@mdaemon/process-queue';
-import { parseRecord, recordEvents, type JournalRecord } from './records';
+import fc from 'fast-check';
+import { parseRecord, putJson, recordEvents, type JournalRecord } from './records';
+
+describe('putJson', () => {
+  // Keys JSON orders or treats specially: array indexes come first, whatever order they were added in
+  const key = fc.oneof(fc.string({ unit: 'binary' }), fc.constantFrom('__proto__', '0', '1', '10', '4294967294', '4294967295', '-1', '01', 'toJSON'));
+  const value = fc.oneof(
+    fc.jsonValue({ stringUnit: 'binary' }),
+    fc.double(),
+    fc.date(),
+    fc.constant(undefined),
+  );
+  const item = fc.tuple(fc.oneof(fc.string({ minLength: 1, unit: 'binary' }), fc.integer()), fc.dictionary(key, value))
+    .map(([id, fields]) => ({ ...fields, id }));
+
+  // add() has the item's JSON already: the put record built around it must be the one
+  // JSON.stringify would write for the record holding the stored item (that JSON, parsed)
+  test("is the put record's JSON, around the JSON the stored item was parsed from", () => {
+    fc.assert(fc.property(item, fc.integer({ min: 0, max: 2 ** 50 }), (original, at) => {
+      const json = JSON.stringify(original);
+      const stored = JSON.parse(json);
+      expect(putJson(json, at)).toBe(JSON.stringify({ op: 'put', item: stored, at }));
+    }), { numRuns: 1000 });
+  });
+});
 
 describe('parseRecord', () => {
   test.each([
@@ -36,6 +60,10 @@ describe('parseRecord', () => {
     ['a put whose item has no id', { op: 'put', item: { name: 'x' }, at: 1 }, /item/],
     ['a put whose item has an empty id', { op: 'put', item: { id: '' }, at: 1 }, /item/],
     ['a put whose item has a boolean id', { op: 'put', item: { id: true }, at: 1 }, /item/],
+    // JSON.parse reads 1e400 as Infinity, which JSON.stringify writes back as null
+    ['a put whose item has an infinite id', JSON.parse('{"op":"put","item":{"id":1e400},"at":1}'), /item/],
+    ['a delete with an infinite id', JSON.parse('{"op":"delete","id":-1e400}'), /id/],
+    ['a take with an infinite id', JSON.parse('{"op":"take","ids":[1e400]}'), /ids/],
     ['a put without at', { op: 'put', item: { id: 1 } }, /at/],
     ['a put with a string at', { op: 'put', item: { id: 1 }, at: '1' }, /at/],
     ['a take without ids', { op: 'take' }, /ids/],
@@ -86,6 +114,20 @@ describe('recordEvents', () => {
     queue.getNextItem();
     queue.processBatch(2);
     expect(records).toEqual([{ op: 'take', ids: [3] }, { op: 'take', ids: [2, 1] }]);
+  });
+
+  // One record for a huge batch could pass the longest line a journal may hold, and be read back
+  // as damage: the batch is recorded as takes of about 1 MiB of ids each
+  test('splits the take of a large batch into records of about 1 MiB of ids each', () => {
+    const { queue, records } = recorded({ maxSize: Infinity });
+    const ids = Array.from({ length: 300 }, (_, n) => `${n}`.padStart(10_000, 'x'));
+    queue.queueMany(ids.map(id => ({ id }) as unknown as Job));
+    records.length = 0;
+    queue.processBatch(300);
+    expect(records.length).toBe(3);
+    expect(records.flatMap(record => (record as { ids: string[] }).ids)).toEqual([...ids].reverse());
+    for (const record of records)
+      expect(JSON.stringify(record).length).toBeLessThan(1024 * 1024 + 10_100);
   });
 
   test('records an ack, or ackAll when everything is released', () => {
@@ -145,6 +187,22 @@ describe('recordEvents', () => {
     queue.queueItem({ id: 1 });
     await settle();
     expect(records.at(-1)).toEqual({ op: 'dead', item: { id: 1 }, error: 'plain' });
+  });
+
+  test('records an error message that is not a string as its string', async () => {
+    const odd = Object.assign(new Error(), { message: 42 });
+    const { queue, records } = recorded({ worker: () => Promise.reject(odd) });
+    queue.queueItem({ id: 1 });
+    await settle();
+    expect(records.at(-1)).toEqual({ op: 'dead', item: { id: 1 }, error: '42' });
+  });
+
+  // Recovery doesn't use it, and a worker's error message has no size limit
+  test("records only the first 1,024 characters of a dead item's error message", async () => {
+    const { queue, records } = recorded({ worker: () => Promise.reject(new Error('e'.repeat(100_000))) });
+    queue.queueItem({ id: 1 });
+    await settle();
+    expect(records.at(-1)).toEqual({ op: 'dead', item: { id: 1 }, error: 'e'.repeat(1024) });
   });
 
   // ProcessQueue dead-letters the item, then emits 'error' (no retry), then 'failed'. A listener

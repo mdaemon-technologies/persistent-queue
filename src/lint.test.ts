@@ -135,11 +135,13 @@ describe('npm run lint', () => {
     expect(result.status).toBe(0);
   }, 60000);
 
-  test('runs before npm run pub publishes', () => {
-    const { scripts } = JSON.parse(readFileSync(resolve(root, 'package.json'), 'utf8'));
-    const steps: string[] = scripts.pub.split(' && ');
-
-    expect(steps).toContain('npm run lint');
-    expect(steps.indexOf('npm run lint')).toBeLessThan(steps.indexOf('npm publish'));
+  // From 1.0.0, .github/workflows/publish.yml lints, builds and tests every release, and stages it
+  // on npm by trusted publishing; a script that publishes from a checkout would skip all that
+  test('no npm script publishes: releases go through the publish workflow, which lints first', () => {
+    const { scripts } = JSON.parse(readFileSync(resolve(root, 'package.json'), 'utf8')) as { scripts: Record<string, string> };
+    expect(Object.entries(scripts).filter(([, command]) => /\bnpm (stage )?publish\b/.test(command))).toEqual([]);
+    const workflow = readFileSync(resolve(root, '.github/workflows/publish.yml'), 'utf8').replace(/\r\n/g, '\n');
+    expect(workflow.indexOf('- run: npm run lint')).toBeGreaterThan(-1);
+    expect(workflow.indexOf('- run: npm run lint')).toBeLessThan(workflow.indexOf('- run: npm stage publish'));
   });
 });

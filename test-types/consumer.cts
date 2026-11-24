@@ -79,7 +79,7 @@ async function use(): Promise<void> {
   await PersistentQueueClass._open(options, {});
 }
 
-const format: 1 = pq.FORMAT_VERSION;
+const format: 2 = pq.FORMAT_VERSION;
 // @ts-expect-error the format version is a number
 const formatName: string = pq.FORMAT_VERSION;
 

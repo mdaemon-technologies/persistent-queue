@@ -2,6 +2,8 @@
 // Their shapes are part of the on-disk format (FORMAT_VERSION).
 import type ProcessQueue from '@mdaemon/process-queue';
 import type { Item, ItemID } from '@mdaemon/process-queue';
+import { describeValue, safeString } from './codec.js';
+import { MAX_STORED_DEPTH } from './format.js';
 
 /** One change to the queue, as the journal records it */
 export type JournalRecord =
@@ -30,15 +32,68 @@ export type JournalRecord =
 
 type Fields = Record<string, unknown>;
 
-/** As ProcessQueue's own check: a non-empty string, or a number other than NaN */
+/** About how many bytes of ids one take record holds */
+const TAKE_BYTES = 1024 * 1024;
+/** How much of a dead item's error message is recorded: recovery doesn't use it, and it has no size limit */
+const ERROR_CHARS = 1024;
+
+/**
+ * The JSON of a put record, built around the item's JSON rather than encoding the item again: the
+ * same text as JSON.stringify of `{ op: 'put', item, at }`, the record recordEvents writes.
+ * @param itemJson - What JSON.stringify wrote for the item, or for a value the item was parsed from
+ */
+export function putJson(itemJson: string, at: number): string {
+  return `{"op":"put","item":${itemJson},"at":${JSON.stringify(at)}}`;
+}
+
+/**
+ * The start of an error's message, as a dead record keeps it. Never throws, though the message may
+ * be anything, or a getter that throws: write() must not throw.
+ */
+function messageOf(error: Error): string {
+  let message: unknown;
+  try {
+    message = error.message;
+  } catch {
+    return '';
+  }
+  return safeString(message).slice(0, ERROR_CHARS);
+}
+
+/**
+ * A non-empty string, or a finite number. ProcessQueue also takes Infinity, but JSON can't write it
+ * (JSON.stringify writes null), so an id read as Infinity (JSON.parse reads 1e400 so) would be
+ * written back as no id at all.
+ */
 export const isItemID = (id: unknown): id is ItemID =>
-  (typeof id === 'string' && id.length > 0) || (typeof id === 'number' && !Number.isNaN(id));
+  (typeof id === 'string' && id.length > 0) || (typeof id === 'number' && Number.isFinite(id));
 
 const isObject = (value: unknown): value is Fields =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
 
 /** A plain object with a valid id */
 export const isItem = (value: unknown): value is Item => isObject(value) && isItemID(value.id);
+
+/**
+ * Whether a value nests at most `max` levels deep, an object or array being one level. Iterative, so
+ * a value nested too deeply for the stack is measured too.
+ */
+export function nestsWithin(value: unknown, max: number): boolean {
+  const pending: [unknown, number][] = [[value, 1]];
+  for (let next = pending.pop(); next; next = pending.pop()) {
+    const [current, depth] = next;
+    if (typeof current !== 'object' || current === null)
+      continue;
+    if (depth > max)
+      return false;
+    for (const child of Object.values(current))
+      pending.push([child, depth + 1]);
+  }
+  return true;
+}
+
+/** An item as read from disk: a plain object with a valid id, nested at most MAX_STORED_DEPTH levels */
+export const isStoredItem = (value: unknown): value is Item => isItem(value) && nestsWithin(value, MAX_STORED_DEPTH);
 
 const invalid = (op: string, field: string) => new TypeError(`a "${op}" record needs a valid ${field}`);
 
@@ -48,7 +103,7 @@ const check = (ok: boolean, op: string, field: string): void => {
 };
 
 const checkId = (record: Fields, op: string) => check(isItemID(record.id), op, 'id');
-const checkItem = (record: Fields, op: string) => check(isItem(record.item), op, 'item');
+const checkItem = (record: Fields, op: string) => check(isStoredItem(record.item), op, 'item');
 const checkTime = (record: Fields, op: string, field: string) =>
   check(typeof record[field] === 'number' && Number.isFinite(record[field]), op, field);
 const checkAttempt = (record: Fields, op: string) =>
@@ -78,7 +133,7 @@ export function parseRecord(value: unknown): JournalRecord {
     throw new TypeError('the record is not an object');
   const { op } = value;
   if (typeof op !== 'string' || !Object.hasOwn(CHECKS, op))
-    throw new TypeError(`unknown op ${JSON.stringify(op)}`);
+    throw new TypeError(`unknown op ${describeValue(op)}`);
   CHECKS[op as JournalRecord['op']](value, op);
   return value as JournalRecord;
 }
@@ -91,15 +146,33 @@ export function parseRecord(value: unknown): JournalRecord {
  * before it calls ProcessQueue, and `release` for a timed-out item it couldn't queue again. A
  * timeout writes nothing here: the wrapper's re-queue is recorded as a put, which stands for the
  * release too, so a torn write can't keep a release and lose the put.
- * @param write - Must not throw: ProcessQueue would report the error to onListenerError and go on
+ * @param write - Must not throw: ProcessQueue would report the error to onListenerError and go on.
+ * Its second argument is true for the delete record of an expired item.
  * @param now - The clock, which must agree with the one ProcessQueue uses for enqueue and retry times
  */
-export function recordEvents<T extends Item>(queue: ProcessQueue<T>, write: (record: JournalRecord) => void, now: () => number = () => Date.now()): void {
+export function recordEvents<T extends Item>(queue: ProcessQueue<T>, write: (record: JournalRecord, expired?: boolean) => void, now: () => number = () => Date.now()): void {
   queue.on('added', item => write({ op: 'put', item, at: now() }));
-  queue.on('processing', taken => write({ op: 'take', ids: (Array.isArray(taken) ? taken : [taken]).map(item => item.id) }));
+  queue.on('processing', taken => {
+    // Several records for a large batch, so none is longer than a journal line may be
+    let ids: ItemID[] = [];
+    let bytes = 0;
+    for (const { id } of Array.isArray(taken) ? taken : [taken]) {
+      const size = Buffer.byteLength(JSON.stringify(id)) + 1;
+      if (ids.length > 0 && bytes + size > TAKE_BYTES) {
+        write({ op: 'take', ids });
+        ids = [];
+        bytes = 0;
+      }
+      ids.push(id);
+      bytes += size;
+    }
+    write({ op: 'take', ids });
+  });
   queue.on('done', item => write(item ? { op: 'ack', id: item.id } : { op: 'ackAll' }));
   queue.on('removed', item => write({ op: 'delete', id: item.id }));
-  queue.on('expired', item => write({ op: 'delete', id: item.id }));
+  // Marked: ProcessQueue takes every expired item out before it emits 'expired' for the first, so a
+  // listener may queue an id again before its item's own 'expired' (see PersistentQueue.addStored)
+  queue.on('expired', item => write({ op: 'delete', id: item.id }, true));
   // ProcessQueue dead-letters an item, then emits 'error' with no retry, then 'failed'. The dead
   // record is written at that 'error', before any later listener can queue the item again; the
   // 'failed' that follows is then skipped. A failure with no worker error emits only 'failed'.
@@ -108,7 +181,7 @@ export function recordEvents<T extends Item>(queue: ProcessQueue<T>, write: (rec
   queue.on('error', (item, error, retry) => {
     if (!retry) {
       recordedAtError.set(item.id, (recordedAtError.get(item.id) ?? 0) + 1);
-      write({ op: 'dead', item, error: error.message });
+      write({ op: 'dead', item, error: messageOf(error) });
       return;
     }
     write(retry.delay > 0
@@ -124,6 +197,6 @@ export function recordEvents<T extends Item>(queue: ProcessQueue<T>, write: (rec
         recordedAtError.set(item.id, pending - 1);
       return;
     }
-    write({ op: 'dead', item, error: error.message });
+    write({ op: 'dead', item, error: messageOf(error) });
   });
 }

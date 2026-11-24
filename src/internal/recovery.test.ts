@@ -196,6 +196,20 @@ describe('recover', () => {
     test('trims a checkpoint whose dead letters exceed it', () => {
       expect(ids(fold([], { maxDeadLetterSize: 1 }, { queue: [], deadLetterQueue: [{ id: 1 }, { id: 2 }] }).deadLetterQueue)).toEqual([2]);
     });
+
+    // Trimmed in batches as they come, and to the limit at the end
+    test('keeps the newest maxDeadLetterSize of thousands of dead letters', () => {
+      const records = Array.from({ length: 5000 }, (_, id) => dead(id));
+      expect(ids(fold(records, { maxDeadLetterSize: 3 }).deadLetterQueue)).toEqual([4997, 4998, 4999]);
+    });
+
+    // Spread into one call, as many arguments as dead letters overflowed the stack
+    test('loads a checkpoint holding 200,000 dead letters', () => {
+      const deadLetterQueue = Array.from({ length: 200_000 }, (_, id) => ({ id }));
+      const recovered = fold([], { maxDeadLetterSize: 200_000 }, { queue: [], deadLetterQueue });
+      expect(recovered.deadLetterQueue).toHaveLength(200_000);
+      expect(recovered.deadLetterQueue[199_999]).toEqual({ id: 199_999 });
+    });
   });
 
   describe('clear and clearDead', () => {
@@ -207,6 +221,24 @@ describe('recover', () => {
 
     test('clearDead empties the dead letters only', () => {
       expect(fold([put(1), { op: 'dead', item: { id: 9 }, error: '' }, { op: 'clearDead' }])).toEqual({ ...EMPTY, queue: [{ id: 1 }] });
+    });
+  });
+
+  // Each put of a new id searched the whole queue for it: 100,000 puts took over 30 seconds
+  describe('speed', () => {
+    test.each([false, true])('replays 100,000 puts, then takes them as the worker would (emplace %s), within 2 seconds', emplace => {
+      const count = 100_000;
+      const records: JournalRecord[] = [];
+      for (let id = 0; id < count; id++)
+        records.push(put(id));
+      // The worker takes from the front: the newest put by default, the oldest with emplace
+      for (let n = 0; n < count; n++)
+        records.push({ op: 'take', ids: [emplace ? n : count - 1 - n] });
+      const started = performance.now();
+      const recovered = fold(records, { emplace });
+      expect(performance.now() - started).toBeLessThan(2000);
+      expect(recovered.inProcess).toHaveLength(count);
+      expect(recovered.queue).toEqual([]);
     });
   });
 
@@ -231,6 +263,10 @@ describe('recover', () => {
       ['inProcess that is not an array', { queue: [], inProcess: {} }],
       ['a bad dead letter', { queue: [], deadLetterQueue: [null] }],
       ['itemState that is not an array', { queue: [], itemState: 'x' }],
+      // Absent lists are empty, but null isn't absent
+      ['inProcess that is null', { queue: [], inProcess: null }],
+      ['a deadLetterQueue that is null', { queue: [], deadLetterQueue: null }],
+      ['itemState that is null', { queue: [], itemState: null }],
       ['an itemState entry without an id', { queue: [], itemState: [{ attempts: 1 }] }],
       ['an itemState entry with a bad attempts', { queue: [{ id: 1 }], itemState: [{ id: 1, attempts: -1 }] }],
       ['an itemState entry with a bad retryAt', { queue: [{ id: 1 }], itemState: [{ id: 1, retryAt: 'soon' }] }],

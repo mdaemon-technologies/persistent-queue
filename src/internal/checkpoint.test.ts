@@ -1,8 +1,9 @@
 import { join, resolve } from 'node:path';
 import { MemoryFileSystem, tornWrite, zeroFilled } from '../testing/memoryFileSystem';
-import { readCheckpoint, writeCheckpoint } from './checkpoint';
+import { encodeCheckpoint, readCheckpoint, writeCheckpoint } from './checkpoint';
 import { CorruptionError, encodeRecord } from './codec';
-import { FORMAT_VERSION } from './format';
+import { crc32 } from './crc32';
+import { FORMAT_VERSION, MAX_LINE_BYTES } from './format';
 
 const dir = resolve('/queue');
 const file = join(dir, 'checkpoint');
@@ -20,18 +21,59 @@ function setup(platform?: string) {
 
 const errorOf = (promise: Promise<unknown>) => promise.then(() => undefined, (error: unknown) => error);
 
+const lines = (...records: unknown[]) => Buffer.concat(records.map(encodeRecord));
+const header = (generation: number, counts: Partial<Record<'queue' | 'inProcess' | 'deadLetterQueue' | 'itemState', number>> = {}) =>
+  ({ format: 2, generation, counts: { queue: 0, inProcess: 0, deadLetterQueue: 0, itemState: 0, ...counts } });
+
 describe('writeCheckpoint', () => {
-  test('writes one record line holding the format, generation and snapshot', async () => {
+  // One record per entry, so no line, nor the file, has to fit in one string
+  test('writes a header with the format, generation and counts, then a record per entry, list by list', async () => {
     const { fs } = setup();
-    await writeCheckpoint(fs, dir, { generation: 3, snapshot: snapshot(1) });
-    expect(fs.contents(file)).toBe(encodeRecord({ format: FORMAT_VERSION, generation: 3, snapshot: snapshot(1) }).toString());
+    const full = { queue: [{ id: 1 }, { id: 2 }], inProcess: [{ id: 3 }], deadLetterQueue: [{ id: 4 }], itemState: [{ id: 1, attempts: 2 }] };
+    await writeCheckpoint(fs, dir, { generation: 3, snapshot: full });
+    expect(FORMAT_VERSION).toBe(2);
+    expect(fs.contents(file)).toBe(lines(
+      { format: 2, generation: 3, counts: { queue: 2, inProcess: 1, deadLetterQueue: 1, itemState: 1 } },
+      { id: 1 }, { id: 2 }, { id: 3 }, { id: 4 }, { id: 1, attempts: 2 },
+    ).toString());
+  });
+
+  test('writes the lists a snapshot leaves out as empty', async () => {
+    const { fs } = setup();
+    await writeCheckpoint(fs, dir, { generation: 0, snapshot: { queue: [{ id: 1 }] } });
+    expect(fs.contents(file)).toBe(lines(header(0, { queue: 1 }), { id: 1 }).toString());
+  });
+
+  test('writes about 1 MiB at a time', async () => {
+    const { fs } = setup();
+    const writes: number[] = [];
+    fs.inject(operation => {
+      if (operation.name === 'write')
+        writes.push(operation.data!.length);
+      return undefined;
+    });
+    const queue = Array.from({ length: 30 }, (_, id) => ({ id, text: 'x'.repeat(100_000) }));
+    await writeCheckpoint(fs, dir, { generation: 0, snapshot: { queue } });
+    expect(writes.length).toBe(3);
+    expect(Math.max(...writes)).toBeLessThan(1024 * 1024 + 100_100);
+    expect((await readCheckpoint(fs, dir))?.snapshot).toEqual({ queue, inProcess: [], deadLetterQueue: [], itemState: [] });
+  });
+
+  // Encoded when the snapshot is taken, so later changes to the queue can't reach the file
+  test('takes a checkpoint encoded earlier, which keeps the snapshot as it was then', async () => {
+    const { fs } = setup();
+    const changing = snapshot(1);
+    const encoded = encodeCheckpoint({ generation: 4, snapshot: changing });
+    changing.queue.push({ id: 2 });
+    await writeCheckpoint(fs, dir, encoded);
+    expect(await readCheckpoint(fs, dir)).toEqual({ generation: 4, snapshot: snapshot(1) });
   });
 
   // Written aside and synced, so the rename never exposes a partial file; then the rename is synced
   test('writes a temp file, syncs it, renames it over the checkpoint, and syncs the directory', async () => {
     const { fs, log } = setup();
     await writeCheckpoint(fs, dir, { generation: 0, snapshot: snapshot(1) });
-    expect(log).toEqual(['open checkpoint.tmp', 'write checkpoint.tmp', 'datasync checkpoint.tmp', 'close checkpoint.tmp', 'rename checkpoint.tmp', 'syncDir']);
+    expect(log).toEqual(['unlink checkpoint.tmp', 'open checkpoint.tmp', 'write checkpoint.tmp', 'datasync checkpoint.tmp', 'close checkpoint.tmp', 'rename checkpoint.tmp', 'syncDir']);
     expect(await fs.restart().readdir(dir)).toEqual(['checkpoint']);
   });
 
@@ -42,14 +84,43 @@ describe('writeCheckpoint', () => {
     expect(await readCheckpoint(fs, dir)).toEqual({ generation: 1, snapshot: snapshot(1) });
   });
 
-  // A crash at any point leaves the old checkpoint or the new one, whatever the disk kept
-  test.each(['linux', 'win32'])('on %s, leaves a readable checkpoint, old or new, after a crash at any point', async platform => {
+  // Another user who can write the directory could plant a link to one of this user's files: it
+  // must be removed, not written through
+  test('replaces a link planted as the temp file, leaving what it points to alone', async () => {
+    const { fs } = setup();
+    const victim = resolve('/home/me/.bashrc');
+    fs.seed(victim, 'precious');
+    fs.seedLink(temp, victim);
+    await writeCheckpoint(fs, dir, { generation: 1, snapshot: snapshot(1) });
+    expect(fs.contents(victim)).toBe('precious');
+    expect(await readCheckpoint(fs, dir)).toEqual({ generation: 1, snapshot: snapshot(1) });
+  });
+
+  test('fails, writing nothing, when the temp file is a directory', async () => {
+    const { fs } = setup();
+    await fs.mkdir(temp);
+    await expect(writeCheckpoint(fs, dir, { generation: 1, snapshot: snapshot(1) })).rejects.toMatchObject({ code: 'EISDIR' });
+    expect(await readCheckpoint(fs, dir)).toBeUndefined();
+  });
+
+  // A crash at any point leaves the old checkpoint or the new one, whatever the disk kept: also
+  // between the writes of a checkpoint of several chunks
+  test.each([['linux', 1], ['win32', 1], ['linux', 3], ['win32', 3]])('on %s, with %d chunks, leaves a readable checkpoint, old or new, after a crash at any point', async (platform, chunks) => {
+    const big = (n: number) => ({ queue: Array.from({ length: chunks * 2 }, (_, id) => ({ id, n, text: 'x'.repeat(chunks > 1 ? 600_000 : 1) })) });
     for (let k = 0; ; k++) {
       const fs = new MemoryFileSystem({ platform });
       fs.seed(dir);
-      await writeCheckpoint(fs, dir, { generation: 1, snapshot: snapshot(1) });
+      await writeCheckpoint(fs, dir, { generation: 1, snapshot: big(1) });
+      let writes = 0;
+      fs.inject(operation => {
+        if (operation.name === 'write')
+          writes++;
+        return undefined;
+      });
       fs.crashAfter(k);
-      const written = await writeCheckpoint(fs, dir, { generation: 2, snapshot: snapshot(2) }).then(() => true, () => false);
+      const written = await writeCheckpoint(fs, dir, { generation: 2, snapshot: big(2) }).then(() => true, () => false);
+      if (written)
+        expect(writes).toBe(chunks);
 
       for (const outcome of [{}, { metadata: 1 }, { metadata: Infinity }, { metadata: Infinity, data: tornWrite(1) },
         { metadata: Infinity, data: tornWrite(0.5) }, { metadata: Infinity, data: zeroFilled }]) {
@@ -61,9 +132,9 @@ describe('writeCheckpoint', () => {
       if (written)
         break;
     }
-  });
+  }, 30_000);
 
-  test.each(['open', 'write', 'datasync', 'close', 'rename', 'syncDir'])('rejects when %s fails, leaving the old checkpoint and no temp file', async name => {
+  test.each(['unlink', 'open', 'write', 'datasync', 'close', 'rename', 'syncDir'])('rejects when %s fails, leaving the old checkpoint and no temp file', async name => {
     const { fs } = setup();
     await writeCheckpoint(fs, dir, { generation: 1, snapshot: snapshot(1) });
     const error = Object.assign(new Error('EIO'), { code: 'EIO' });
@@ -88,7 +159,7 @@ describe('writeCheckpoint', () => {
     test('flushes the renamed checkpoint instead of syncing the directory', async () => {
       const { fs, log } = setup('win32');
       await writeCheckpoint(fs, dir, { generation: 0, snapshot: snapshot(1) });
-      expect(log).toEqual(['open checkpoint.tmp', 'write checkpoint.tmp', 'datasync checkpoint.tmp', 'close checkpoint.tmp',
+      expect(log).toEqual(['unlink checkpoint.tmp', 'open checkpoint.tmp', 'write checkpoint.tmp', 'datasync checkpoint.tmp', 'close checkpoint.tmp',
         'rename checkpoint.tmp', 'open checkpoint', 'datasync checkpoint', 'close checkpoint']);
       expect((await readCheckpoint(fs.restart(), dir))?.generation).toBe(0);
     });
@@ -175,24 +246,57 @@ describe('readCheckpoint', () => {
     await expect(readCheckpoint(fs, dir)).rejects.toBe(error);
   });
 
-  const good = encodeRecord({ format: 1, generation: 2, snapshot: snapshot(1) });
+  test('reads back what writeCheckpoint wrote', async () => {
+    const { fs } = setup();
+    const full = { queue: [{ id: 1 }, { id: 'b' }], inProcess: [{ id: 3 }], deadLetterQueue: [{ id: 4 }, { id: 5 }], itemState: [{ id: 3, attempts: 1 }] };
+    await writeCheckpoint(fs, dir, { generation: 7, snapshot: full });
+    expect(await readCheckpoint(fs, dir)).toEqual({ generation: 7, snapshot: full });
+  });
+
+  // 0.1.0 wrote format 1: the whole checkpoint as one record line
+  test('reads a format 1 checkpoint', async () => {
+    const { fs } = setup();
+    fs.seed(file, encodeRecord({ format: 1, generation: 2, snapshot: snapshot(1) }));
+    expect(await readCheckpoint(fs, dir)).toEqual({ generation: 2, snapshot: snapshot(1) });
+  });
+
+  // A FIFO would hang the read, and a link could point anywhere
+  test('throws CorruptionError for a checkpoint that is not a regular file', async () => {
+    const { fs } = setup();
+    fs.seedFifo(file);
+    const error = await errorOf(readCheckpoint(fs, dir));
+    expect(error).toBeInstanceOf(CorruptionError);
+    expect((error as CorruptionError).path).toBe(file);
+  });
+
+  const good = lines(header(2, { queue: 1 }), { id: 1 });
+  const v1 = encodeRecord({ format: 1, generation: 2, snapshot: snapshot(1) });
 
   // The checkpoint is renamed into place only once it is complete and synced, so any damage is corruption
   test.each([
     ['an empty file', Buffer.alloc(0)],
-    ['a torn line', good.subarray(0, good.length - 5)],
+    ['a torn last line', good.subarray(0, good.length - 5)],
     ['a missing newline', good.subarray(0, good.length - 1)],
-    ['a bad checksum', Buffer.concat([Buffer.from('00000000'), good.subarray(8)])],
-    ['two records', Buffer.concat([good, good])],
-    ['a record that is not an object', encodeRecord([1, 2])],
-    ['a null record', encodeRecord(null)],
-    ['format 0', encodeRecord({ format: 0, generation: 2, snapshot: {} })],
-    ['a format that is not a number', encodeRecord({ format: '1', generation: 2, snapshot: {} })],
-    ['a negative generation', encodeRecord({ format: 1, generation: -1, snapshot: {} })],
-    ['a fractional generation', encodeRecord({ format: 1, generation: 1.5, snapshot: {} })],
-    ['a generation that is not a number', encodeRecord({ format: 1, generation: '2', snapshot: {} })],
-    ['no snapshot', encodeRecord({ format: 1, generation: 2 })],
-    ['a snapshot that is an array', encodeRecord({ format: 1, generation: 2, snapshot: [] })],
+    ['a bad checksum', Buffer.concat([good.subarray(0, good.length - lines({ id: 1 }).length), Buffer.from('00000000'), lines({ id: 1 }).subarray(8)])],
+    ['fewer entries than the header counts', lines(header(2, { queue: 2 }), { id: 1 })],
+    ['more entries than the header counts', lines(header(2, { queue: 1 }), { id: 1 }, { id: 2 })],
+    ['a header that is not an object', lines([1, 2])],
+    ['a null header', lines(null)],
+    ['format 0', lines({ ...header(2), format: 0 })],
+    ['a format that is not a number', lines({ ...header(2), format: '2' })],
+    ['a negative generation', lines(header(-1))],
+    ['a fractional generation', lines(header(1.5))],
+    ['a generation that is not a number', lines({ ...header(2), generation: '2' })],
+    ['no counts', lines({ format: 2, generation: 2 })],
+    ['counts that are an array', lines({ format: 2, generation: 2, counts: [] })],
+    ['a missing count', lines({ format: 2, generation: 2, counts: { queue: 0, inProcess: 0, deadLetterQueue: 0 } })],
+    ['a negative count', lines(header(2, { itemState: -1 }))],
+    ['a fractional count', lines(header(2, { queue: 0.5 }))],
+    ['a count that is not a number', lines(header(2, { inProcess: '0' as unknown as number }))],
+    ['a format 1 checkpoint with a second record', Buffer.concat([v1, v1])],
+    ['a format 1 checkpoint with a torn line', v1.subarray(0, v1.length - 5)],
+    ['a format 1 checkpoint without a snapshot', encodeRecord({ format: 1, generation: 2 })],
+    ['a format 1 snapshot that is an array', encodeRecord({ format: 1, generation: 2, snapshot: [] })],
   ])('throws CorruptionError for %s', async (_, content) => {
     const { fs } = setup();
     fs.seed(file, content);
@@ -201,13 +305,32 @@ describe('readCheckpoint', () => {
     expect((error as CorruptionError).path).toBe(file);
   });
 
+  // The error names the bad value: one nested too deeply for JSON.stringify must not overflow the stack
+  test('throws CorruptionError for a header value nested too deeply to describe', async () => {
+    // Too deep for JSON.stringify, so written as text; JSON.parse reads it
+    const deep = '['.repeat(100_000) + '0' + ']'.repeat(100_000);
+    const line = (json: string) => Buffer.from(`${crc32(Buffer.from(json)).toString(16).padStart(8, '0')} ${json}\n`);
+    const { fs } = setup();
+    fs.seed(file, line(`{"format":2,"generation":0,"counts":${deep}}`));
+    expect(await errorOf(readCheckpoint(fs, dir))).toBeInstanceOf(CorruptionError);
+    fs.seed(file, line(`{"format":${deep},"generation":0}`));
+    expect(await errorOf(readCheckpoint(fs, dir))).toBeInstanceOf(CorruptionError);
+  });
+
+  // An entry is never that long: it is damage, and its bytes are never held in memory
+  test('throws CorruptionError for an entry longer than any record', async () => {
+    const { fs } = setup();
+    fs.seed(file, Buffer.concat([lines(header(2, { queue: 1 })), Buffer.alloc(MAX_LINE_BYTES + 1, 0x61), Buffer.from('\n')]));
+    await expect(readCheckpoint(fs, dir)).rejects.toThrow(`longer than ${MAX_LINE_BYTES} bytes`);
+  });
+
   test('refuses a checkpoint in a newer format, naming both versions', async () => {
     const { fs } = setup();
-    fs.seed(file, encodeRecord({ format: 2, generation: 0, snapshot: {} }));
+    fs.seed(file, lines({ ...header(0), format: 3 }));
     const error = await errorOf(readCheckpoint(fs, dir)) as Error;
     expect(error).not.toBeInstanceOf(CorruptionError);
+    expect(error.message).toMatch(/format 3/);
     expect(error.message).toMatch(/format 2/);
-    expect(error.message).toMatch(/format 1/);
     expect(error.message).toContain(file);
   });
 });

@@ -5,7 +5,7 @@ import type { ItemID, OverflowStrategy } from '@mdaemon/process-queue';
 import fc from 'fast-check';
 import { readCheckpoint } from './internal/checkpoint';
 import type { Lease, PersistentQueue, PersistentQueueOptions } from './persistentQueue';
-import { MemoryFileSystem, tornWrite, zeroFilled, type CrashOutcome } from './testing/memoryFileSystem';
+import { MemoryFileSystem, lostStart, tornWrite, zeroFilled, type CrashOutcome } from './testing/memoryFileSystem';
 import { QUEUE_DIR, controlledWorker, openQueue, settle, type Job } from './testHelpers';
 
 interface Config {
@@ -66,10 +66,10 @@ const crashPoint = fc.oneof({ arbitrary: fc.nat({ max: 25 }), weight: 1 }, { arb
 /** What a crash leaves beyond what was synced */
 const outcome: fc.Arbitrary<CrashOutcome> = fc.record({
   metadata: fc.oneof(fc.constant(0), fc.integer({ min: 1, max: 5 }), fc.constant(Infinity)),
-  data: fc.constantFrom('synced', 'torn', 'zero', 'current'),
+  data: fc.constantFrom('synced', 'torn', 'zero', 'current', 'lostStart'),
 }).map(({ metadata, data }) => ({
   metadata,
-  data: { synced: undefined, torn: tornWrite(0.5), zero: zeroFilled, current: tornWrite(1) }[data],
+  data: { synced: undefined, torn: tornWrite(0.5), zero: zeroFilled, current: tornWrite(1), lostStart: lostStart(0.5) }[data],
 }));
 
 /**

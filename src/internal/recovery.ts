@@ -2,8 +2,8 @@
 // rules (process-queue's processQueue.ts and internal/orderedQueue.ts), to rebuild the snapshot
 // to pass to ProcessQueue.deserialize.
 import type { Item, ItemID, ItemState, Snapshot } from '@mdaemon/process-queue';
-import { CorruptionError } from './codec.js';
-import { isItem, isItemID, parseRecord, type JournalRecord } from './records.js';
+import { CorruptionError, describeValue } from './codec.js';
+import { isItemID, isStoredItem, parseRecord, type JournalRecord } from './records.js';
 
 /** The ProcessQueue options that decide where items go, with ProcessQueue's defaults */
 export interface RecoveryOptions<T extends Item> {
@@ -62,21 +62,23 @@ function checkSnapshot<T extends Item>(value: unknown, file: string): Snapshot<T
   if (!isObject(value) || !Array.isArray(value.queue))
     fail('queue is not an array');
   const snapshot = value as Record<string, unknown>;
+  // An absent list is empty, as in ProcessQueue.deserialize, but null isn't absent
+  const listOf = (name: string) => (snapshot[name] === undefined ? [] : snapshot[name]);
   for (const name of ['queue', 'inProcess', 'deadLetterQueue'] as const) {
-    const list = snapshot[name] ?? [];
+    const list = listOf(name);
     if (!Array.isArray(list))
       fail(`${name} is not an array`);
-    if (!(list as unknown[]).every(isItem))
-      fail(`${name} holds an item without a valid id`);
+    if (!(list as unknown[]).every(isStoredItem))
+      fail(`${name} holds an item without a valid id, or nested too deeply`);
   }
   // The fold keys items by id, so a duplicate would vanish before deserialize could reject it
   const ids = new Set<unknown>();
-  for (const item of [...(snapshot.queue as Item[]), ...((snapshot.inProcess ?? []) as Item[])]) {
+  for (const item of [...(snapshot.queue as Item[]), ...(listOf('inProcess') as Item[])]) {
     if (ids.has(item.id))
-      fail(`id ${JSON.stringify(item.id)} appears twice`);
+      fail(`id ${describeValue(item.id)} appears twice`);
     ids.add(item.id);
   }
-  const itemState = snapshot.itemState ?? [];
+  const itemState = listOf('itemState');
   if (!Array.isArray(itemState))
     fail('itemState is not an array');
   for (const entry of itemState as unknown[]) {
@@ -84,7 +86,7 @@ function checkSnapshot<T extends Item>(value: unknown, file: string): Snapshot<T
       (entry.attempts === undefined || (Number.isSafeInteger(entry.attempts) && (entry.attempts as number) >= 0)) &&
       isTime(entry.retryAt) && isTime(entry.enqueuedAt);
     if (!ok)
-      fail(`itemState holds an invalid entry: ${JSON.stringify(entry)}`);
+      fail(`itemState holds an invalid entry: ${describeValue(entry)}`);
   }
   return snapshot as unknown as Snapshot<T>;
 }
@@ -92,7 +94,7 @@ function checkSnapshot<T extends Item>(value: unknown, file: string): Snapshot<T
 /** The queue's state as the records describe it, changed by the rules ProcessQueue follows */
 class QueueState<T extends Item> {
   /** Queued items ready to process, in order */
-  private queue: T[] = [];
+  private readonly queue = new OrderedItems<T>();
   /** Enqueue times of ready items, kept only with a TTL; retried items have none */
   private readonly enqueuedAt = new Map<ItemID, number>();
   /** Items awaiting a retry, in the order their retries were scheduled */
@@ -121,7 +123,7 @@ class QueueState<T extends Item> {
       if (state?.retryAt !== undefined) {
         this.awaiting.set(item.id, { item, retryAt: state.retryAt });
       } else {
-        this.queue.push(item);
+        this.queue.insert(item, null);
         if (state?.enqueuedAt !== undefined)
           this.enqueuedAt.set(item.id, state.enqueuedAt);
       }
@@ -154,7 +156,7 @@ class QueueState<T extends Item> {
 
   snapshot(): Required<Snapshot<T>> {
     const awaiting = [...this.awaiting.values()].map(({ item }) => item);
-    const queue = [...awaiting, ...this.queue];
+    const queue = [...awaiting, ...this.queue.values()];
     const inProcess = [...this.inProcess.values()];
     const itemState: ItemState[] = [];
     for (const { id } of [...queue, ...inProcess]) {
@@ -172,6 +174,7 @@ class QueueState<T extends Item> {
         state.enqueuedAt = enqueuedAt;
       itemState.push(state);
     }
+    this.trimDead();
     return { queue, inProcess, deadLetterQueue: [...this.dead], itemState };
   }
 
@@ -183,24 +186,22 @@ class QueueState<T extends Item> {
       this.release(id);
     // Its retry timer fired, unrecorded: it is back in the queue, where insertRetry put it
     this.resumeRetry(id);
-    const existing = this.indexOf(id);
-    if (this.emplace && existing >= 0) {
-      this.queue[existing] = item;
+    const existing = this.queue.get(id);
+    if (this.emplace && existing) {
+      existing.item = item;
     } else {
-      const insertAt = this.insertIndex(item, existing);
-      if (existing >= 0)
-        this.queue.splice(existing, 1);
-      this.queue.splice(insertAt, 0, item);
+      const before = this.insertionPoint(item, existing);
+      this.queue.remove(id);
+      this.queue.insert(item, before);
     }
     this.enqueuedAt.set(id, at);
   }
 
   private take(id: ItemID): void {
     this.resumeRetry(id);
-    const index = this.indexOf(id);
-    if (index < 0)
+    const item = this.queue.remove(id);
+    if (!item)
       return;
-    const [item] = this.queue.splice(index, 1);
     this.enqueuedAt.delete(id);
     this.inProcess.set(id, item);
   }
@@ -248,7 +249,7 @@ class QueueState<T extends Item> {
   }
 
   private clear(): void {
-    this.queue = [];
+    this.queue.clear();
     this.enqueuedAt.clear();
     this.awaiting.clear();
     this.inProcess.clear();
@@ -257,7 +258,16 @@ class QueueState<T extends Item> {
 
   /** Appends dead letters, dropping the oldest beyond maxDeadLetterSize */
   private addDead(items: T[]): void {
-    this.dead.push(...items);
+    // A loop, not push(...items): a call with as many arguments as items overflows the stack
+    for (const item of items)
+      this.dead.push(item);
+    // Trimmed in batches: removing from the front of a long array, one at a time, is slow
+    if (this.dead.length > 2 * this.maxDeadLetterSize + 1024)
+      this.trimDead();
+  }
+
+  /** Drops the oldest dead letters beyond maxDeadLetterSize */
+  private trimDead(): void {
     const excess = this.dead.length - this.maxDeadLetterSize;
     if (excess > 0)
       this.dead.splice(0, excess);
@@ -274,39 +284,106 @@ class QueueState<T extends Item> {
 
   /** OrderedQueue.insertRetry: comparator order, or the front. Retried items have no enqueue time. */
   private insertRetry(item: T): void {
-    this.queue.splice(this.comparator ? this.insertIndex(item, -1) : 0, 0, item);
+    this.queue.insert(item, this.comparator ? this.insertionPoint(item) : this.queue.first());
   }
 
   private removeQueued(id: ItemID): boolean {
-    const index = this.indexOf(id);
-    if (index < 0)
+    if (!this.queue.remove(id))
       return false;
-    this.queue.splice(index, 1);
     this.enqueuedAt.delete(id);
     return true;
   }
 
-  private indexOf(id: ItemID): number {
-    return this.queue.findIndex(item => item.id === id);
-  }
-
   /**
    * OrderedQueue._findInsertIndex: before the first item the comparator puts after this one, or
-   * the back with emplace, or the front. `skip` is the index of the item's old copy, which is
-   * removed before inserting.
+   * the back; without a comparator, the back with emplace, or the front. `skip` is the item's old
+   * copy, which is removed before inserting.
+   * @returns The entry to insert before, or null for the back
    */
-  private insertIndex(item: T, skip: number): number {
-    const remaining = this.queue.length - (skip >= 0 ? 1 : 0);
-    if (!this.comparator)
-      return this.emplace ? remaining : 0;
-    let position = 0;
-    for (let i = 0; i < this.queue.length; i++) {
-      if (i === skip)
-        continue;
-      if (this.comparator(item, this.queue[i]) < 0)
-        return position;
-      position++;
+  private insertionPoint(item: T, skip?: Entry<T>): Entry<T> | null {
+    const { comparator } = this;
+    if (!comparator)
+      return this.emplace ? null : this.queue.first(skip);
+    return this.queue.find(other => comparator(item, other) < 0, skip);
+  }
+}
+
+interface Entry<T> {
+  item: T;
+  prev: Entry<T> | null;
+  next: Entry<T> | null;
+}
+
+/**
+ * Queued items in order: a linked list indexed by id, so taking or removing an item anywhere, or
+ * adding one at either end, takes the same time however long the queue is
+ */
+class OrderedItems<T extends Item> {
+  private head: Entry<T> | null = null;
+  private tail: Entry<T> | null = null;
+  private readonly entries = new Map<ItemID, Entry<T>>();
+
+  get(id: ItemID): Entry<T> | undefined {
+    return this.entries.get(id);
+  }
+
+  /** The first entry other than `skip`, or null if there is none */
+  first(skip?: Entry<T>): Entry<T> | null {
+    return this.head === skip ? (this.head?.next ?? null) : this.head;
+  }
+
+  /** The first entry other than `skip` whose item passes `test`, or null if there is none */
+  find(test: (item: T) => boolean, skip?: Entry<T>): Entry<T> | null {
+    for (let entry = this.head; entry; entry = entry.next) {
+      if (entry !== skip && test(entry.item))
+        return entry;
     }
-    return position;
+    return null;
+  }
+
+  /** Inserts an item whose id isn't queued before `before`, or at the back for null */
+  insert(item: T, before: Entry<T> | null): void {
+    const prev = before ? before.prev : this.tail;
+    const entry: Entry<T> = { item, prev, next: before };
+    if (prev)
+      prev.next = entry;
+    else
+      this.head = entry;
+    if (before)
+      before.prev = entry;
+    else
+      this.tail = entry;
+    this.entries.set(item.id, entry);
+  }
+
+  /** Removes the item with the id, and returns it; undefined if none is queued */
+  remove(id: ItemID): T | undefined {
+    const entry = this.entries.get(id);
+    if (!entry)
+      return undefined;
+    this.entries.delete(id);
+    if (entry.prev)
+      entry.prev.next = entry.next;
+    else
+      this.head = entry.next;
+    if (entry.next)
+      entry.next.prev = entry.prev;
+    else
+      this.tail = entry.prev;
+    return entry.item;
+  }
+
+  clear(): void {
+    this.head = null;
+    this.tail = null;
+    this.entries.clear();
+  }
+
+  /** The items, in order */
+  values(): T[] {
+    const items: T[] = [];
+    for (let entry = this.head; entry; entry = entry.next)
+      items.push(entry.item);
+    return items;
   }
 }

@@ -1,6 +1,6 @@
 import { join, resolve } from 'node:path';
 import { errorCode } from '../internal/fileSystem';
-import { CrashError, MemoryFileSystem, tornWrite, zeroFilled, type Operation } from './memoryFileSystem';
+import { CrashError, MemoryFileSystem, lostStart, tornWrite, zeroFilled, type Operation } from './memoryFileSystem';
 
 const dir = resolve('/queue');
 const file = join(dir, 'f');
@@ -40,14 +40,14 @@ describe('MemoryFileSystem', () => {
       const again = await fs.open(file, 'a');
       await again.write(bytes('!'));
       await again.close();
-      expect(text(await fs.readFile(file))).toBe('onetwo!');
+      expect(fs.contents(file)).toBe('onetwo!');
     });
 
     test("'w' empties an existing file; 'wx' fails with EEXIST; 'r+' fails with ENOENT for a missing file", async () => {
       const fs = await fresh();
       await writeFile(fs, file, 'old content');
       await writeFile(fs, file, 'new');
-      expect(text(await fs.readFile(file))).toBe('new');
+      expect(fs.contents(file)).toBe('new');
       expect(await rejectionCode(fs.open(file, 'wx'))).toBe('EEXIST');
       expect(await rejectionCode(fs.open(join(dir, 'missing'), 'r+'))).toBe('ENOENT');
     });
@@ -58,7 +58,7 @@ describe('MemoryFileSystem', () => {
       const handle = await fs.open(file, 'r+');
       await handle.write(bytes('XY'));
       await handle.close();
-      expect(text(await fs.readFile(file))).toBe('XYcdef');
+      expect(fs.contents(file)).toBe('XYcdef');
     });
 
     test('truncate shortens, or extends with zeros', async () => {
@@ -66,9 +66,9 @@ describe('MemoryFileSystem', () => {
       await writeFile(fs, file, 'abcdef');
       const handle = await fs.open(file, 'r+');
       await handle.truncate(2);
-      expect(text(await fs.readFile(file))).toBe('ab');
+      expect(fs.contents(file)).toBe('ab');
       await handle.truncate(4);
-      expect([...await fs.readFile(file)]).toEqual([0x61, 0x62, 0, 0]);
+      expect([...Buffer.from(fs.contents(file)!)]).toEqual([0x61, 0x62, 0, 0]);
       await handle.close();
     });
 
@@ -95,16 +95,109 @@ describe('MemoryFileSystem', () => {
       const fs = await fresh();
       expect(await rejectionCode(fs.open(join(dir, 'no', 'f'), 'a'))).toBe('ENOENT');
       expect(await rejectionCode(fs.open(dir, 'a'))).toBe('EISDIR');
+      expect(await rejectionCode(fs.open(dir, 'wx'))).toBe('EEXIST');
     });
 
-    test('readFile fails with ENOENT for a missing file and EISDIR for a directory, and returns a copy', async () => {
+    test('openRead reads a file a part at a time; it fails with ENOENT for a missing file and EFTYPE for a directory', async () => {
       const fs = await fresh();
-      expect(await rejectionCode(fs.readFile(file))).toBe('ENOENT');
-      expect(await rejectionCode(fs.readFile(dir))).toBe('EISDIR');
-      await writeFile(fs, file, 'abc');
-      const data = await fs.readFile(file);
-      data[0] = 0;
-      expect(text(await fs.readFile(file))).toBe('abc');
+      expect(await rejectionCode(fs.openRead(file))).toBe('ENOENT');
+      expect(await rejectionCode(fs.openRead(dir))).toBe('EFTYPE');
+      await writeFile(fs, file, 'abcde');
+      const handle = await fs.openRead(file);
+      const buffer = Buffer.alloc(3);
+      expect(await handle.read(buffer, 0)).toBe(3);
+      expect(text(buffer)).toBe('abc');
+      expect(await handle.read(buffer, 3)).toBe(2);
+      expect(text(buffer.subarray(0, 2))).toBe('de');
+      expect(await handle.read(buffer, 5)).toBe(0);
+      await handle.close();
+      expect(await rejectionCode(handle.read(buffer, 0))).toBe('EBADF');
+    });
+
+    test('stat reports a directory or file, with its mode and owner; uid is 1000, or undefined in win32 mode', async () => {
+      const fs = await fresh();
+      expect(fs.uid).toBe(1000);
+      expect(new MemoryFileSystem({ platform: 'win32' }).uid).toBeUndefined();
+      expect(new MemoryFileSystem({ uid: 7 }).uid).toBe(7);
+      await writeFile(fs, file, '');
+      expect(await fs.stat(dir)).toEqual({ isDirectory: true, mode: 0o40700, uid: 1000 });
+      expect(await fs.stat(file)).toEqual({ isDirectory: false, mode: 0o100600, uid: 1000 });
+      expect(await rejectionCode(fs.stat(join(dir, 'missing')))).toBe('ENOENT');
+    });
+
+    // As node:fs's, whatever the umask
+    test('files are created with mode 0600 and directories with 0700; tests can change both, and the owner', async () => {
+      const fs = await fresh();
+      await writeFile(fs, file, '', 'wx');
+      await fs.mkdir(join(dir, 'sub'));
+      expect(fs.modeOf(file)).toBe(0o600);
+      expect(fs.modeOf(join(dir, 'sub'))).toBe(0o700);
+      fs.setAttributes(dir, { mode: 0o777, uid: 5 });
+      expect(await fs.stat(dir)).toEqual({ isDirectory: true, mode: 0o40777, uid: 5 });
+      expect(fs.modeOf(join(dir, 'missing'))).toBeUndefined();
+      expect(() => fs.setAttributes(join(dir, 'missing'), { mode: 0 })).toThrow(/ENOENT/);
+    });
+
+    test('a symbolic link: writing follows it, except with wx; openRead refuses it; unlink removes the link only', async () => {
+      const fs = await fresh();
+      const target = join(dir, 'target');
+      fs.seed(target, 'secret');
+      fs.seedLink(file, target);
+      expect(await fs.readdir(dir)).toEqual(expect.arrayContaining(['f', 'target']));
+      expect(await rejectionCode(fs.openRead(file))).toBe('EFTYPE');
+      expect(await rejectionCode(fs.open(file, 'wx'))).toBe('EEXIST');
+      await writeFile(fs, file, 'overwritten');
+      expect(fs.contents(target)).toBe('overwritten');
+      await fs.unlink(file);
+      expect(await fs.readdir(dir)).toEqual(['target']);
+      expect(fs.contents(target)).toBe('overwritten');
+    });
+
+    test("stat follows links; lstat describes a link or FIFO itself, with the link's owner", async () => {
+      const fs = await fresh();
+      fs.seed(join(dir, 'real'));
+      fs.seedLink(join(dir, 'link'), join(dir, 'real'), 2000);
+      fs.seedLink(join(dir, 'mine'), join(dir, 'real'));
+      fs.seedFifo(join(dir, 'fifo'));
+      expect(await fs.stat(join(dir, 'link'))).toEqual({ isDirectory: true, mode: 0o40700, uid: 1000 });
+      expect(await fs.lstat(join(dir, 'link'))).toEqual({ isDirectory: false, isSymbolicLink: true, mode: 0o120777, uid: 2000 });
+      expect((await fs.lstat(join(dir, 'mine'))).uid).toBe(1000);
+      expect(await fs.lstat(join(dir, 'fifo'))).toEqual({ isDirectory: false, isSymbolicLink: false, mode: 0o10600, uid: 1000 });
+      expect(await fs.lstat(join(dir, 'real'))).toEqual({ isDirectory: true, isSymbolicLink: false, mode: 0o40700, uid: 1000 });
+      expect(await rejectionCode(fs.lstat(join(dir, 'missing')))).toBe('ENOENT');
+      await expect(fs.lstat(join(dir, 'missing'))).rejects.toThrow(/lstat/);
+      expect(new MemoryFileSystem({ platform: 'win32' }).uid).toBeUndefined();
+      const windows = new MemoryFileSystem({ platform: 'win32' });
+      windows.seedLink(join(dir, 'link'), join(dir, 'real'));
+      windows.seedFifo(join(dir, 'fifo'));
+      expect((await windows.lstat(join(dir, 'link'))).uid).toBe(0);
+      expect((await windows.lstat(join(dir, 'fifo'))).uid).toBe(0);
+    });
+
+    test('realpath follows links, also to a directory, and fails with ENOENT for a missing path', async () => {
+      const fs = await fresh();
+      fs.seed(join(dir, 'real', 'f'), 'x');
+      fs.seedLink(join(dir, 'link'), join(dir, 'real'));
+      fs.seedLink(join(dir, 'link2'), join(dir, 'link'));
+      expect(await fs.realpath(join(dir, 'link2'))).toBe(join(dir, 'real'));
+      expect(await fs.realpath(dir)).toBe(dir);
+      expect(await rejectionCode(fs.realpath(join(dir, 'missing')))).toBe('ENOENT');
+      // A link to a directory counts as one when making directories
+      expect(await fs.mkdir(join(dir, 'link'))).toBeUndefined();
+    });
+
+    test('a FIFO: openRead refuses it; opening it to write waits for a reader that never comes', async () => {
+      const fs = await fresh();
+      fs.seedFifo(file);
+      expect(await fs.readdir(dir)).toEqual(['f']);
+      expect(await rejectionCode(fs.openRead(file))).toBe('EFTYPE');
+      expect(await rejectionCode(fs.open(file, 'wx'))).toBe('EEXIST');
+      let settled = false;
+      fs.open(file, 'a').finally(() => { settled = true; });
+      await new Promise(resolve => setTimeout(resolve, 10));
+      expect(settled).toBe(false);
+      await fs.unlink(file);
+      expect(await fs.readdir(dir)).toEqual([]);
     });
 
     test('readdir lists the files and directories directly inside, and fails with ENOENT otherwise', async () => {
@@ -125,16 +218,42 @@ describe('MemoryFileSystem', () => {
       expect(await rejectionCode(fs.mkdir(join(file, 'x')))).toBe('ENOTDIR');
     });
 
+    // As node:fs's: mkdir doesn't replace what is there, nor make a directory a dangling link names
+    test('mkdir fails with EEXIST over a FIFO or a dangling link, and ENOTDIR under one', async () => {
+      const fs = await fresh();
+      fs.seedFifo(join(dir, 'fifo'));
+      fs.seedLink(join(dir, 'dangling'), join(dir, 'nowhere'));
+      expect(await rejectionCode(fs.mkdir(join(dir, 'fifo')))).toBe('EEXIST');
+      expect(await rejectionCode(fs.mkdir(join(dir, 'dangling')))).toBe('EEXIST');
+      expect(await rejectionCode(fs.mkdir(join(dir, 'fifo', 'x')))).toBe('ENOTDIR');
+      expect((await fs.readdir(dir)).sort()).toEqual(['dangling', 'fifo']);
+      expect(await rejectionCode(fs.stat(join(dir, 'nowhere')))).toBe('ENOENT');
+    });
+
     test('rename replaces the target; a missing source fails with ENOENT', async () => {
       const fs = await fresh();
       await writeFile(fs, join(dir, 'tmp'), 'new');
       await writeFile(fs, file, 'old');
       await fs.rename(join(dir, 'tmp'), file);
-      expect(text(await fs.readFile(file))).toBe('new');
+      expect(fs.contents(file)).toBe('new');
       expect(await fs.readdir(dir)).toEqual(['f']);
       expect(await rejectionCode(fs.rename(join(dir, 'tmp'), file))).toBe('ENOENT');
       await fs.mkdir(join(dir, 'sub'));
       expect(await rejectionCode(fs.rename(file, join(dir, 'sub')))).toBe('EISDIR');
+    });
+
+    // rename replaces the link or FIFO, rather than writing through it
+    test('rename replaces a link or FIFO at the target', async () => {
+      const fs = await fresh();
+      fs.seed(join(dir, 'secret'), 'secret');
+      fs.seedLink(file, join(dir, 'secret'));
+      fs.seedFifo(join(dir, 'fifo'));
+      await writeFile(fs, join(dir, 'tmp'), 'new');
+      await fs.rename(join(dir, 'tmp'), file);
+      await writeFile(fs, join(dir, 'tmp'), 'other');
+      await fs.rename(join(dir, 'tmp'), join(dir, 'fifo'));
+      expect((await fs.readdir(dir)).sort()).toEqual(['f', 'fifo', 'secret']);
+      expect([fs.contents(file), fs.contents(join(dir, 'fifo')), fs.contents(join(dir, 'secret'))]).toEqual(['new', 'other', 'secret']);
     });
 
     test('rename refuses to move a file to another directory, which the fake does not model', async () => {
@@ -164,8 +283,7 @@ describe('MemoryFileSystem', () => {
       const fs = new MemoryFileSystem();
       fs.seed(join(dir, 'sub', 'f'), 'content');
       const after = fs.restart();
-      expect(text(await after.readFile(join(dir, 'sub', 'f')))).toBe('content');
-      expect(after.contents(join(dir, 'sub', 'f'))).toBe('content');
+            expect(after.contents(join(dir, 'sub', 'f'))).toBe('content');
       expect(after.contents(join(dir, 'nothing'))).toBeUndefined();
     });
   });
@@ -336,6 +454,8 @@ describe('MemoryFileSystem', () => {
       expect(fs.restart({ data: tornWrite(0) }).contents(file)).toBe('base|');
       expect(fs.restart({ data: tornWrite(1) }).contents(file)).toBe('base|abcdef');
       expect(fs.restart({ data: zeroFilled }).contents(file)).toBe('base|\0\0\0\0\0\0');
+      expect(fs.restart({ data: lostStart(0.5) }).contents(file)).toBe('base|\0\0\0def');
+      expect(fs.restart({ data: lostStart(0) }).contents(file)).toBe('base|abcdef');
     });
 
     // After a truncate the current bytes don't extend the synced ones; either version may survive
@@ -346,6 +466,7 @@ describe('MemoryFileSystem', () => {
       await handle.truncate(5);
       expect(fs.restart({ data: tornWrite(0.5) }).contents(file)).toBe('keep|torn');
       expect(fs.restart({ data: zeroFilled }).contents(file)).toBe('keep|torn');
+      expect(fs.restart({ data: lostStart(0.5) }).contents(file)).toBe('keep|torn');
     });
 
     test('every operation after crash() fails with CrashError, and changes nothing', async () => {
@@ -370,18 +491,21 @@ describe('MemoryFileSystem', () => {
       await handle.size();
       await handle.truncate(0);
       await handle.close();
-      await fs.readFile(file);
+      const reader = await fs.openRead(file);
+      await reader.read(Buffer.alloc(1), 0);
+      await reader.close();
+      await fs.stat(dir);
       await fs.readdir(dir);
       await fs.mkdir(join(dir, 'd'));
       await fs.rename(file, join(dir, 'g'));
       await fs.unlink(join(dir, 'g'));
       await fs.syncDir(dir);
 
-      expect(seen.map(op => op.name)).toEqual(['open', 'write', 'datasync', 'size', 'truncate', 'close', 'readFile', 'readdir', 'mkdir', 'rename', 'unlink', 'syncDir']);
+      expect(seen.map(op => op.name)).toEqual(['open', 'write', 'datasync', 'size', 'truncate', 'close', 'openRead', 'read', 'close', 'stat', 'readdir', 'mkdir', 'rename', 'unlink', 'syncDir']);
       expect(seen[0]).toEqual({ name: 'open', path: file, flags: 'a' });
       expect(text(seen[1].data)).toBe('x');
-      expect(seen[9]).toEqual({ name: 'rename', path: file, to: join(dir, 'g') });
-      expect(fs.operations).toBe(12);
+      expect(seen[12]).toEqual({ name: 'rename', path: file, to: join(dir, 'g') });
+      expect(fs.operations).toBe(15);
     });
 
     test('a fault that returns an error fails the operation without effect', async () => {

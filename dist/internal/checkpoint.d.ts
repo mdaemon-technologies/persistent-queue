@@ -1,5 +1,5 @@
 import type { Item, Snapshot } from '@mdaemon/process-queue';
-import { type FileSystem } from './fileSystem.js';
+import { type FileReader, type FileSystem } from './fileSystem.js';
 /** A checkpoint to write */
 export interface Checkpoint {
     /** Journals with this generation or a later one hold the changes made after the snapshot */
@@ -39,10 +39,10 @@ export declare function encodeCheckpoint({ generation, snapshot }: Checkpoint): 
  * A leftover temp file is removed first, and the new one created exclusively, so a link planted
  * in its place is never written through.
  */
-export declare function writeCheckpoint(fs: FileSystem, dir: string, checkpoint: Checkpoint | EncodedCheckpoint, { sleep, abort }?: WriteOptions): Promise<void>;
+export declare function writeCheckpoint(fs: Pick<FileSystem, 'platform' | 'open' | 'rename' | 'syncDir' | 'unlink'>, dir: string, checkpoint: Checkpoint | EncodedCheckpoint, { sleep, abort }?: WriteOptions): Promise<void>;
 /**
  * Reads the checkpoint, in format 2 or 1, a chunk at a time; undefined if there is none. Throws
  * CorruptionError for a damaged one (it is only ever renamed into place complete and synced), or
  * one that isn't a regular file, and an Error for one written in a newer format.
  */
-export declare function readCheckpoint(fs: FileSystem, dir: string): Promise<StoredCheckpoint | undefined>;
+export declare function readCheckpoint(fs: FileReader, dir: string): Promise<StoredCheckpoint | undefined>;

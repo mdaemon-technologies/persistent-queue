@@ -1,5 +1,5 @@
 import fc from 'fast-check';
-import { CorruptionError, describeValue, encodeJson, encodeRecord, safeString } from './codec';
+import { CorruptionError, LF, describeValue, encodeJson, encodeRecord, safeString } from './codec';
 import { MAX_LINE_BYTES } from './format';
 import { crc32 } from './crc32';
 
@@ -10,6 +10,13 @@ const expectedLine = (json: string) => {
   const body = Buffer.from(json, 'utf8');
   return Buffer.concat([Buffer.from(`${crc32(body).toString(16).padStart(8, '0')} `), body, Buffer.from('\n')]);
 };
+
+describe('LF', () => {
+  test('is the newline byte that ends every record line', () => {
+    expect(LF).toBe(0x0a);
+    expect(encodeRecord({}).at(-1)).toBe(LF);
+  });
+});
 
 describe('encodeJson', () => {
   // The queue hands over JSON it already has, rather than encode a value twice: the line must be

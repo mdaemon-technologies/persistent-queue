@@ -3,7 +3,8 @@
 import { crc32 } from './crc32.js';
 import { MAX_LINE_BYTES } from './format.js';
 
-const LF = 0x0a;
+/** The newline that ends every record line */
+export const LF = 0x0a;
 const SPACE = 0x20;
 const CRC_DIGITS = 8;
 /** Where the JSON starts: after the CRC and its space */
@@ -26,17 +27,26 @@ export function encodeRecord(value: unknown): Buffer {
   return encodeJson(json);
 }
 
+/** The length of the record line of JSON this many bytes long: its checksum and space, the JSON and the newline */
+const lineLength = (jsonBytes: number): number => BODY + jsonBytes + 1;
+
+/** Whether a record of this JSON fits in a line, with its checksum and newline */
+export function fitsInLine(json: string): boolean {
+  return lineLength(Buffer.byteLength(json, 'utf8')) <= MAX_LINE_BYTES;
+}
+
 /**
  * The record line of a value's JSON, as JSON.stringify wrote it (the caller vouches for that).
  * Throws a TypeError for a line longer than MAX_LINE_BYTES.
  */
 export function encodeJson(json: string): Buffer {
   const length = Buffer.byteLength(json, 'utf8');
-  if (BODY + length + 1 > MAX_LINE_BYTES)
+  const size = lineLength(length);
+  if (size > MAX_LINE_BYTES)
     throw new TypeError(`Cannot encode the record: its line would be longer than ${MAX_LINE_BYTES} bytes`);
   // One buffer for the whole line. Every byte of it is written below, so none of the memory it
   // reuses can reach the disk.
-  const line = Buffer.allocUnsafe(BODY + length + 1);
+  const line = Buffer.allocUnsafe(size);
   line.write(json, BODY, 'utf8');
   line.write(crc32(line.subarray(BODY, BODY + length)).toString(16).padStart(CRC_DIGITS, '0'), 0, 'latin1');
   line[CRC_DIGITS] = SPACE;

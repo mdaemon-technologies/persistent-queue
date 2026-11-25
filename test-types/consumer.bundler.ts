@@ -1,5 +1,5 @@
 // A consumer that a bundler builds (moduleResolution "bundler").
-import PersistentQueueClass, { FORMAT_VERSION, PersistentQueue, type Lease, type PersistentQueueEvents, type PersistentQueueOptions } from '@mdaemon/persistent-queue';
+import PersistentQueueClass, { FORMAT_VERSION, PersistentQueue, type DirectoryTrust, type Lease, type PersistentQueueEvents, type PersistentQueueOptions, type TornWrite } from '@mdaemon/persistent-queue';
 
 // The default export and the named one are the same class
 const same: typeof PersistentQueue = PersistentQueueClass;
@@ -15,6 +15,7 @@ const options: PersistentQueueOptions<Job> = {
   maxRetries: 3,
   retryDelay: attempt => attempt * 1000,
   processingTimeout: 30000,
+  trust: { owners: [1000, 65534], groups: [2000], everyone: false },
 };
 
 async function use(): Promise<void> {
@@ -32,6 +33,10 @@ async function use(): Promise<void> {
   queue.once('drain', () => undefined);
   queue.on('fatal', error => error);
   queue.on('compactionError', error => error);
+  queue.on('tornWrite', torn => `${torn.file} ${torn.offset + torn.bytes}`);
+  const torn: TornWrite = { file: 'journal.0.log', offset: 0, bytes: 1 };
+  const trust: DirectoryTrust = { owners: [0] };
+  void [torn, trust];
   const handler: PersistentQueueEvents<Job>['processing'] = () => undefined;
   queue.off('processing', handler);
   queue.pause();

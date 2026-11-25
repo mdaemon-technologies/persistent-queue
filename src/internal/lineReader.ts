@@ -1,9 +1,8 @@
 // Reads record files a chunk at a time, so a file of any size is read in bounded memory, and a
 // line longer than a limit is skipped rather than kept.
-import { CorruptionError, decodeLine } from './codec.js';
-import { closeQuietly, errorCode, type FileSystem, type ReadHandle } from './fileSystem.js';
+import { CorruptionError, LF, decodeLine } from './codec.js';
+import { closeQuietly, errorCode, type FileReader, type ReadHandle } from './fileSystem.js';
 
-const LF = 0x0a;
 /** Bytes read at a time */
 const CHUNK = 1024 * 1024;
 
@@ -17,7 +16,7 @@ export type Line =
   | { kind: 'partial'; offset: number };
 
 /** Opens a file to read; anything but a regular file is a CorruptionError naming it */
-async function openFile(fs: FileSystem, file: string): Promise<ReadHandle> {
+async function openFile(fs: FileReader, file: string): Promise<ReadHandle> {
   try {
     return await fs.openRead(file);
   } catch (error) {
@@ -43,7 +42,7 @@ export class LineReader {
    * such as ENOENT, pass on.
    * @param chunk - Bytes read at a time, 1 MiB by default
    */
-  static async open(fs: FileSystem, file: string, { chunk = CHUNK }: { chunk?: number } = {}): Promise<LineReader> {
+  static async open(fs: FileReader, file: string, { chunk = CHUNK }: { chunk?: number } = {}): Promise<LineReader> {
     return new LineReader(await openFile(fs, file), chunk);
   }
 
@@ -99,7 +98,7 @@ export class LineReader {
  * @returns Its bytes, or undefined if it has more than `limit`
  * @throws {CorruptionError} If it isn't a regular file
  */
-export async function readSmallFile(fs: FileSystem, file: string, limit: number): Promise<Uint8Array | undefined> {
+export async function readSmallFile(fs: FileReader, file: string, limit: number): Promise<Uint8Array | undefined> {
   const handle = await openFile(fs, file);
   try {
     const buffer = Buffer.alloc(limit + 1);

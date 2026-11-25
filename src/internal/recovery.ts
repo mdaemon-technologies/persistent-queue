@@ -3,7 +3,7 @@
 // to pass to ProcessQueue.deserialize.
 import type { Item, ItemID, ItemState, Snapshot } from '@mdaemon/process-queue';
 import { CorruptionError, describeValue } from './codec.js';
-import { isItemID, isStoredItem, parseRecord, type JournalRecord } from './records.js';
+import { isCount, isItemID, isObject, isStoredItem, isTime, parseRecord, type JournalRecord } from './records.js';
 
 /** The ProcessQueue options that decide where items go, with ProcessQueue's defaults */
 export interface RecoveryOptions<T extends Item> {
@@ -48,10 +48,7 @@ export function recover<T extends Item>({ checkpoint, journals, options = {} }: 
   return state.snapshot();
 }
 
-const isObject = (value: unknown): value is Record<string, unknown> =>
-  typeof value === 'object' && value !== null && !Array.isArray(value);
-
-const isTime = (value: unknown) => value === undefined || (typeof value === 'number' && Number.isFinite(value));
+const isOptionalTime = (value: unknown) => value === undefined || isTime(value);
 
 /**
  * Checks the shape the fold relies on, and that no id is queued or in process twice.
@@ -83,8 +80,8 @@ function checkSnapshot<T extends Item>(value: unknown, file: string): Snapshot<T
     fail('itemState is not an array');
   for (const entry of itemState as unknown[]) {
     const ok = isObject(entry) && isItemID(entry.id) &&
-      (entry.attempts === undefined || (Number.isSafeInteger(entry.attempts) && (entry.attempts as number) >= 0)) &&
-      isTime(entry.retryAt) && isTime(entry.enqueuedAt);
+      (entry.attempts === undefined || isCount(entry.attempts)) &&
+      isOptionalTime(entry.retryAt) && isOptionalTime(entry.enqueuedAt);
     if (!ok)
       fail(`itemState holds an invalid entry: ${describeValue(entry)}`);
   }
@@ -221,21 +218,28 @@ class QueueState<T extends Item> {
   }
 
   private retry(id: ItemID, attempt: number, retryAt: number): void {
-    const item = this.inProcess.get(id);
-    if (!item)
-      return;
-    this.inProcess.delete(id);
-    this.attempts.set(id, attempt);
-    this.awaiting.set(id, { item, retryAt });
+    const item = this.leaveFailed(id, attempt);
+    if (item)
+      this.awaiting.set(id, { item, retryAt });
   }
 
   private requeue(id: ItemID, attempt: number): void {
+    const item = this.leaveFailed(id, attempt);
+    if (item)
+      this.insertRetry(item);
+  }
+
+  /**
+   * An in-process item failed `attempt` times, and leaves process to be tried again
+   * @returns The item; undefined if it wasn't in process
+   */
+  private leaveFailed(id: ItemID, attempt: number): T | undefined {
     const item = this.inProcess.get(id);
     if (!item)
-      return;
+      return undefined;
     this.inProcess.delete(id);
     this.attempts.set(id, attempt);
-    this.insertRetry(item);
+    return item;
   }
 
   /** An item failed for good, from wherever it was */

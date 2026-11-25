@@ -843,6 +843,58 @@ describe('acquireLock', () => {
     await lock.release();
   });
 
+  // Its lock removed as stale on its last try, it didn't look again, and blamed the last open it had
+  // backed off from (or itself), not the open that removed it and has the directory
+  test('names the open that has the directory when its lock was removed as stale on its last try', async () => {
+    const fs = setup();
+    let lists = 0;
+    let previous: string | undefined;
+    fs.inject(operation => {
+      if (operation.name === 'readdir') {
+        if (previous)
+          void fs.unlink(previous);
+        previous = undefined;
+        // Five tries contend with an open still checking; the sixth finds none
+        if (++lists <= 5) {
+          const token = lists.toString(16).padStart(32, '0');
+          previous = join(dir, lockName(token));
+          fs.seed(previous, `${OTHER} ${token} 7\n`);
+        }
+      }
+      // Once marked, its lock is removed, and the open that removed it has the directory
+      if (operation.name === 'close' && lists === 7 && isLockName(basename(operation.path)) && basename(operation.path) !== OTHER_LOCK) {
+        void fs.unlink(operation.path);
+        fs.seed(join(dir, OTHER_LOCK), having(3000));
+      }
+      return undefined;
+    });
+    const error = await errorOf(acquireLock(fs, dir, { pid: ME, isAlive: () => true, sleep: noSleep, held: new Set(), abandoned: new Set() })) as LockedError;
+    expect(error).toBeInstanceOf(LockedError);
+    expect(error.message).toBe(`${dir} is already open in process 3000`);
+    expect(error.pid).toBe(3000);
+  });
+
+  // No open removes a lock while its open is checking, so only something that deletes lock files
+  // could: it gives up, saying so, rather than name an open, or loop for good
+  test('gives up after twelve tries if its lock keeps being removed, naming no other open', async () => {
+    const fs = setup();
+    let created = 0;
+    fs.inject(operation => {
+      if (operation.name === 'open' && operation.flags === 'wx')
+        created++;
+      if (operation.name === 'close' && isLockName(basename(operation.path)))
+        void fs.unlink(operation.path);
+      return undefined;
+    });
+    const error = await errorOf(acquireLock(fs, dir, { pid: ME, isAlive: () => true, sleep: noSleep, held: new Set(), abandoned: new Set() })) as LockedError;
+    expect(error).toBeInstanceOf(LockedError);
+    expect(error.message).toBe(`${dir} couldn't be locked, as its lock file kept being removed`);
+    // No open has it: a pid, its own, would only mislead, as to a script that kills it
+    expect(error).not.toHaveProperty('pid');
+    expect(created).toBe(12);
+    expect(await locks(fs)).toEqual([]);
+  });
+
   // B stalls between creating its lock and writing it, so A takes the empty lock for stale, removes
   // it, has the directory, and lets it go. B then has the directory, and must have a lock for it.
   test('writes its lock again if it was removed as stale before it had the directory', async () => {

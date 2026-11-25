@@ -17,6 +17,7 @@ const options: pq.PersistentQueueOptions<Job> = {
   maxRetries: 3,
   retryDelay: attempt => attempt * 1000,
   processingTimeout: 30000,
+  trust: { owners: [1000, 65534], groups: [2000], everyone: false },
 };
 
 async function use(): Promise<void> {
@@ -34,6 +35,10 @@ async function use(): Promise<void> {
   queue.once('drain', () => undefined);
   queue.on('fatal', error => error);
   queue.on('compactionError', error => error);
+  queue.on('tornWrite', torn => `${torn.file} ${torn.offset + torn.bytes}`);
+  const torn: pq.TornWrite = { file: 'journal.0.log', offset: 0, bytes: 1 };
+  const trust: pq.DirectoryTrust = { owners: [0] };
+  void [torn, trust];
   const handler: pq.PersistentQueueEvents<Job>['processing'] = () => undefined;
   queue.off('processing', handler);
   queue.pause();

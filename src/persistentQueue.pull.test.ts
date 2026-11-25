@@ -456,6 +456,26 @@ describe('found in the second review', () => {
     }
   });
 
+  // Emitted for real once the eviction was over, they weren't emitted again for the hidden copies
+  test.each([
+    ['takes', 'take', ['empty']],
+    ['removes', 'remove', ['empty', 'drain']],
+  ] as const)("drop-oldest emits empty and drain once when an 'added' listener %s the new item", async (_, action, expected) => {
+    const queue = await openPull(fs, { maxSize: 1, overflowStrategy: 'drop-oldest' });
+    await queue.add({ id: 1 });
+    const events: string[] = [];
+    queue.on('empty', () => events.push('empty'));
+    queue.on('drain', () => events.push('drain'));
+    queue.on('added', item => {
+      if (item.id === 2)
+        void (action === 'take' ? queue.take() : queue.remove(2));
+    });
+    expect(await queue.add({ id: 2 })).toBe(true);
+    await settle();
+    expect(events).toEqual(expected);
+    await queue.close();
+  });
+
   // In ProcessQueue the new item is in when 'removed' fires, so the listener's clear() clears it too
   test("drop-oldest adds nothing when a 'removed' listener cleared the queue", async () => {
     const queue = await openPull(fs, { maxSize: 2, overflowStrategy: 'drop-oldest' });
@@ -475,6 +495,35 @@ describe('found in the second review', () => {
     fs.crash();
     const after = await openPull(fs.restart(), { maxSize: 2, overflowStrategy: 'drop-oldest' });
     expect(after.getQueue()).toEqual([]);
+    await after.close();
+  });
+
+  // The item being admitted counted as queued after the clear that took it too, so the queue looked
+  // fuller than it was: an add was refused, or evicted one the listener had just added
+  test.each([
+    [1, [{ id: 'c' }]],
+    [2, [{ id: 'c1' }, { id: 'c2' }]],
+  ])("drop-oldest finds room for adds a 'removed' listener makes after its clear(), with maxSize %i", async (maxSize, added) => {
+    const queue = await openPull(fs, { maxSize, overflowStrategy: 'drop-oldest' });
+    await queue.addMany(Array.from({ length: maxSize }, (_, index) => ({ id: index })));
+    const events: string[] = [];
+    let adds: Promise<boolean>[] = [];
+    queue.once('removed', item => {
+      events.push(`removed ${item.id}`);
+      void queue.clear();
+      adds = added.map(job => queue.add(job));
+    });
+    queue.on('empty', () => events.push('empty'));
+    queue.on('drain', () => events.push('drain'));
+    expect(await queue.add({ id: 'b' })).toBe(true);
+    expect(await Promise.all(adds)).toEqual(added.map(() => true));
+    // Newest first, as without emplace
+    expect(queue.getQueue()).toEqual([...added].reverse());
+    // Emitted as the clear empties the queue, as ProcessQueue does
+    expect(events).toEqual(['removed 0', 'empty', 'drain']);
+    fs.crash();
+    const after = await openPull(fs.restart(), { maxSize, overflowStrategy: 'drop-oldest' });
+    expect(after.getQueue()).toEqual([...added].reverse());
     await after.close();
   });
 

@@ -5,6 +5,7 @@ import PersistentQueue, { FORMAT_VERSION, PersistentQueue as Named } from './per
 import { readCheckpoint } from './internal/checkpoint';
 import { encodeJson, encodeRecord } from './internal/codec';
 import { MAX_LINE_BYTES } from './internal/format';
+import { CHECKPOINT } from './internal/layout';
 import { MemoryFileSystem, fsError, lostStart } from './testing/memoryFileSystem';
 import { QUEUE_DIR, controlledWorker, listing, lockFiles, openQueue, settle, type Job } from './testHelpers';
 
@@ -424,6 +425,55 @@ describe('PersistentQueue', () => {
       await after.close();
     });
 
+    // ProcessQueue refuses an add whose comparator changes the queue as it places the item, before
+    // it evicts. The check placing it ahead of time skipped that, so the oldest item was evicted.
+    test('with drop-oldest, an add whose comparator changes the queue evicts nothing', async () => {
+      let changed = false;
+      // Called only once the queue below is open
+      const comparator = (a: Job) => {
+        if (a.id === 'c' && !changed) {
+          changed = true;
+          void queue.remove('b');
+        }
+        return 0;
+      };
+      const options = { paused: true, maxSize: 2, overflowStrategy: 'drop-oldest', comparator } as const;
+      const queue = await openQueue(fs, options);
+      await queue.addMany([{ id: 'a' }, { id: 'b' }]);
+      await expect(queue.add({ id: 'c' })).rejects.toThrow('the comparator changed the queue');
+      expect(queue.getQueue()).toEqual([{ id: 'a' }]);
+      fs.crash();
+      const after = await openQueue(fs.restart(), options);
+      expect(after.getQueue()).toEqual([{ id: 'a' }]);
+      await after.close();
+    });
+
+    // ProcessQueue counts only what moves items in its order: queueing, taking, removing, clearing
+    test.each([
+      ['clears the dead letters', {}, (queue: PersistentQueue<Job>): void => { void queue.clearDeadLetterQueue(); }, [{ id: 'b' }, { id: 'c' }]],
+      ['updates a queued item in place, with emplace', { emplace: true }, (queue: PersistentQueue<Job>): void => { void queue.add({ id: 'b', p: 2 }); }, [{ id: 'b', p: 2 }, { id: 'c' }]],
+    ])('with drop-oldest, an add whose comparator %s evicts and goes in, as in ProcessQueue', async (_, extra, change, expected) => {
+      let changed = false;
+      // Called only once the queue below is open
+      const comparator = (a: Job) => {
+        if (a.id === 'c' && !changed) {
+          changed = true;
+          change(queue);
+        }
+        return 0;
+      };
+      const options = { paused: true, maxSize: 2, overflowStrategy: 'drop-oldest', comparator, ...extra } as const;
+      const queue = await openQueue(fs, options);
+      await queue.addMany([{ id: 'a' }, { id: 'b' }]);
+      expect(await queue.add({ id: 'c' })).toBe(true);
+      await settle();
+      expect(queue.getQueue()).toEqual(expected);
+      fs.crash();
+      const after = await openQueue(fs.restart(), options);
+      expect(after.getQueue()).toEqual(expected);
+      await after.close();
+    });
+
     test('with drop-oldest, a listener that adds as an item is evicted keeps the queue within maxSize', async () => {
       const queue = await openQueue(fs, { paused: true, maxSize: 2, overflowStrategy: 'drop-oldest' });
       const events: string[] = [];
@@ -442,6 +492,29 @@ describe('PersistentQueue', () => {
       fs.crash();
       const after = await openQueue(fs.restart(), { paused: true, maxSize: 2, overflowStrategy: 'drop-oldest' });
       expect(after.getQueue()).toEqual([{ id: 3 }, { id: 4 }]);
+      await after.close();
+    });
+
+    // In ProcessQueue the new item is in when 'removed' fires, so with nothing else queued, the
+    // listener's add evicts it; here it was refused, as the new item wasn't queued yet
+    test("with drop-oldest, a 'removed' listener's add evicts the item being added when nothing else is queued", async () => {
+      const queue = await openQueue(fs, { paused: true, maxSize: 1, overflowStrategy: 'drop-oldest' });
+      await queue.add({ id: 'x' });
+      const events: string[] = [];
+      queue.on('added', item => events.push(`added ${item.id}`));
+      queue.on('removed', item => events.push(`removed ${item.id}`));
+      let nested: Promise<boolean> | undefined;
+      queue.once('removed', () => {
+        nested = queue.add({ id: 'b' });
+      });
+      expect(await queue.add({ id: 'a' })).toBe(true);
+      expect(await nested).toBe(true);
+      expect(queue.getQueue()).toEqual([{ id: 'b' }]);
+      // As ProcessQueue's, but for the 'added' it emits for the new item once it was evicted
+      expect(events).toEqual(['removed x', 'removed a', 'added b']);
+      fs.crash();
+      const after = await openQueue(fs.restart(), { paused: true, maxSize: 1, overflowStrategy: 'drop-oldest' });
+      expect(after.getQueue()).toEqual([{ id: 'b' }]);
       await after.close();
     });
 
@@ -939,7 +1012,7 @@ describe('PersistentQueue', () => {
         expect(await files()).toEqual(['checkpoint', 'journal.0.log', 'journal.1.log', 'lock.<token>']);
         vi.advanceTimersByTime(1);
         await settled();
-        expect(await files()).toEqual(['checkpoint', 'journal.2.log', 'lock.<token>']);
+        expect(await files()).toEqual(['checkpoint', 'journal.1.log', 'lock.<token>']);
         await queue.close();
       });
 
@@ -957,11 +1030,11 @@ describe('PersistentQueue', () => {
         remove();
         vi.advanceTimersByTime(4000);
         await settled();
-        expect(await files()).toEqual(['checkpoint', 'journal.4.log', 'lock.<token>']);
+        expect(await files()).toEqual(['checkpoint', 'journal.1.log', 'lock.<token>']);
         // Changes alone start the next, with no wait
         await queue.add({ id: 2 });
         await settled();
-        expect(await files()).toEqual(['checkpoint', 'journal.5.log', 'lock.<token>']);
+        expect(await files()).toEqual(['checkpoint', 'journal.2.log', 'lock.<token>']);
         await queue.close();
       });
 
@@ -972,7 +1045,7 @@ describe('PersistentQueue', () => {
         vi.setSystemTime(Date.now() - 24 * 60 * 60 * 1000);
         vi.advanceTimersByTime(1000);
         await settled();
-        expect(await files()).toEqual(['checkpoint', 'journal.2.log', 'lock.<token>']);
+        expect(await files()).toEqual(['checkpoint', 'journal.1.log', 'lock.<token>']);
         await queue.close();
       });
 
@@ -1017,16 +1090,97 @@ describe('PersistentQueue', () => {
         const { queue, remove } = await failedOnce();
         remove();
         await queue.compact();
-        expect(await files()).toEqual(['checkpoint', 'journal.2.log', 'lock.<token>']);
+        expect(await files()).toEqual(['checkpoint', 'journal.1.log', 'lock.<token>']);
         vi.advanceTimersByTime(1000);
         await settled();
-        expect(await files()).toEqual(['checkpoint', 'journal.2.log', 'lock.<token>']);
+        expect(await files()).toEqual(['checkpoint', 'journal.1.log', 'lock.<token>']);
         fs.inject(operation => (operation.name === 'rename' ? new Error('ENOSPC') : undefined));
         await queue.add({ id: 2 });
         await settled();
         await queue.close().catch(() => undefined);
         expect(vi.getTimerCount()).toBe(0);
       });
+    });
+
+    // Each started a new journal before its checkpoint failed: a disk that stayed full got one a minute
+    test('starts no further journal while its checkpoint keeps failing, however the queue changes', async () => {
+      const queue = await openQueue(fs, { paused: true });
+      await queue.add({ id: 1 });
+      const error = new Error('ENOSPC');
+      const removeFault = fs.inject(operation => (operation.name === 'open' && operation.path.endsWith('checkpoint.tmp') ? error : undefined));
+      for (let attempt = 0; attempt < 5; attempt++)
+        await expect(queue.compact()).rejects.toBe(error);
+      expect(await files()).toEqual(['checkpoint', 'journal.0.log', 'journal.1.log', 'lock.<token>']);
+      // A change since goes in the journal the unwritten checkpoint starts, which still holds it
+      await queue.add({ id: 2 });
+      for (let attempt = 0; attempt < 5; attempt++)
+        await expect(queue.compact()).rejects.toBe(error);
+      expect(await files()).toEqual(['checkpoint', 'journal.0.log', 'journal.1.log', 'lock.<token>']);
+      removeFault();
+      await queue.compact();
+      expect(await files()).toEqual(['checkpoint', 'journal.2.log', 'lock.<token>']);
+      await queue.close();
+      const after = await openQueue(fs, { paused: true });
+      expect(after.getQueue()).toEqual([{ id: 2 }, { id: 1 }]);
+      await after.close();
+    });
+
+    // The disk has room for a checkpoint of the queue as it is now, though not as it was when the
+    // first one failed: that one, written again and again, never fit, until close()
+    test('writes a fresh checkpoint once the queue shrank below the one that failed', async () => {
+      const queue = await openQueue(fs, { paused: true });
+      await queue.addMany(Array.from({ length: 100 }, (_, id) => ({ id, text: 'x'.repeat(10_000) })));
+      const full = new Error('ENOSPC');
+      fs.inject(operation => (operation.name === 'write' && operation.path.endsWith('checkpoint.tmp') && operation.data!.length > 100_000 ? full : undefined));
+      await expect(queue.compact()).rejects.toBe(full);
+      await queue.clear();
+      await queue.compact();
+      expect(await files()).toEqual(['checkpoint', 'journal.2.log', 'lock.<token>']);
+      await queue.add({ id: 'after' });
+      fs.crash();
+      const after = await openQueue(fs.restart(), { paused: true });
+      expect(after.getQueue()).toEqual([{ id: 'after' }]);
+      await after.close();
+    });
+
+    // A larger queue than the checkpoint that failed: that one is written, rather than another
+    // journal started for each try
+    test('writes the checkpoint that failed again while the queue is no smaller', async () => {
+      const queue = await openQueue(fs, { paused: true });
+      await queue.add({ id: 1 });
+      const error = new Error('ENOSPC');
+      const removeFault = fs.inject(operation => (operation.name === 'open' && operation.path.endsWith('checkpoint.tmp') ? error : undefined));
+      await expect(queue.compact()).rejects.toBe(error);
+      for (let id = 2; id < 5; id++) {
+        await queue.add({ id });
+        await expect(queue.compact()).rejects.toBe(error);
+      }
+      expect(await files()).toEqual(['checkpoint', 'journal.0.log', 'journal.1.log', 'lock.<token>']);
+      removeFault();
+      await queue.close();
+      // Its encoded copy isn't kept alive by the closed queue
+      expect((queue as any).unwritten).toBeUndefined();
+    });
+
+    // The checkpoint that failed, then written once the disk has room, with the journal it starts
+    // holding the changes since, recovers the queue as it is
+    test('recovers from a checkpoint written late, and the changes its journal holds', async () => {
+      const queue = await openQueue(fs, { paused: true });
+      await queue.add({ id: 1 });
+      const error = new Error('ENOSPC');
+      const removeFault = fs.inject(operation => (operation.name === 'open' && operation.path.endsWith('checkpoint.tmp') ? error : undefined));
+      await expect(queue.compact()).rejects.toBe(error);
+      await queue.add({ id: 2 });
+      removeFault();
+      // The compaction stops once the late checkpoint is on disk: it fails to start the next journal
+      fs.inject(operation => (operation.name === 'open' && operation.path.endsWith('journal.2.log') ? new Error('EIO') : undefined));
+      await expect(queue.compact()).rejects.toThrow('EIO');
+      // The journal failing is fatal, which lets the lock go
+      expect(await files()).toEqual(['checkpoint', 'journal.1.log']);
+      fs.crash();
+      const after = await openQueue(fs.restart(), { paused: true });
+      expect(after.getQueue()).toEqual([{ id: 2 }, { id: 1 }]);
+      await after.close();
     });
 
     test('a failed rotation is fatal, as any journal failure is', async () => {
@@ -1168,6 +1322,16 @@ describe('PersistentQueue', () => {
       ['no directory', { directory: '' }, /options.directory/],
       ['no worker', { worker: 'x' }, /options.worker/],
       ["an option ProcessQueue rejects", { maxSize: 0 }, /maxSize/],
+      ['trust that is not an object', { trust: 'all' }, /options.trust must be an object/],
+      ['trust that is null', { trust: null }, /options.trust must be an object/],
+      ['trust.owners that is not an array', { trust: { owners: 1000 } }, /options.trust.owners/],
+      ['trust.owners holding a negative id', { trust: { owners: [-1] } }, /options.trust.owners/],
+      ['trust.owners holding a fraction', { trust: { owners: [1.5] } }, /options.trust.owners/],
+      ['trust.owners holding a string', { trust: { owners: ['1000'] } }, /options.trust.owners/],
+      ['trust.groups holding an id too large to be one', { trust: { groups: [2 ** 53] } }, /options.trust.groups/],
+      ['trust.everyone that is not a boolean', { trust: { everyone: 'yes' } }, /options.trust.everyone/],
+      // A misspelled exception would otherwise be dropped without a word, the open then refused
+      ['trust with a name it has no exception for', { trust: { owner: [1000] } }, /options.trust has no "owner"/],
     ])('%s, before touching the disk', async (_, options, message) => {
       const args = options === null ? null : { directory: QUEUE_DIR, worker: () => undefined, ...options };
       await expect(PersistentQueue._open(args as any, { fs })).rejects.toThrow(message);
@@ -1254,6 +1418,48 @@ describe('PersistentQueue', () => {
   describe('open, recovering', () => {
     const file = (name: string) => join(QUEUE_DIR, name);
     const line = (record: unknown) => encodeRecord(record);
+    const nextTurn = () => new Promise(resolve => setImmediate(resolve));
+
+    // A crash cut the last write short: open leaves it out, and says so once it has opened
+    test('emits tornWrite after open, naming the journal, where its torn end began, and the bytes left out', async () => {
+      const first = line({ op: 'put', item: { id: 1 }, at: 1 });
+      fs.seed(file('checkpoint'), line({ format: 1, generation: 0, snapshot: { queue: [] } }));
+      fs.seed(file('journal.0.log'), Buffer.concat([first, Buffer.from('0000 {"op"')]));
+      const queue = await openQueue(fs, { paused: true });
+      const torn = vi.fn();
+      queue.on('tornWrite', torn);
+      await nextTurn();
+      expect(torn).toHaveBeenCalledTimes(1);
+      expect(torn).toHaveBeenCalledWith({ file: file('journal.0.log'), offset: first.length, bytes: 10 });
+      expect(queue.getQueue()).toEqual([{ id: 1 }]);
+      await queue.close();
+    });
+
+    test('emits no tornWrite after an open that left nothing out', async () => {
+      fs.seed(file('checkpoint'), line({ format: 1, generation: 0, snapshot: { queue: [] } }));
+      fs.seed(file('journal.0.log'), line({ op: 'put', item: { id: 1 }, at: 1 }));
+      const queue = await openQueue(fs, { paused: true });
+      const torn = vi.fn();
+      queue.on('tornWrite', torn);
+      await nextTurn();
+      expect(torn).not.toHaveBeenCalled();
+      await queue.close();
+    });
+
+    // The one loss it reports that was acknowledged: 0.1.0 wrote a put that long, last before a crash
+    test('emits tornWrite for a line over 65 MiB at the end of the newest journal, which it leaves out', async () => {
+      const first = line({ op: 'put', item: { id: 1 }, at: 1 });
+      const long = Buffer.from(`00000000 ${'x'.repeat(MAX_LINE_BYTES)}
+`);
+      fs.seed(file('checkpoint'), line({ format: 1, generation: 0, snapshot: { queue: [] } }));
+      fs.seed(file('journal.0.log'), Buffer.concat([first, long]));
+      const queue = await openQueue(fs, { paused: true });
+      const torn = vi.fn();
+      queue.on('tornWrite', torn);
+      await nextTurn();
+      expect(torn).toHaveBeenCalledWith({ file: file('journal.0.log'), offset: first.length, bytes: long.length });
+      await queue.close();
+    }, 30000);
 
     test('replays every journal from the checkpoint on, ignoring older ones, and cuts a torn end', async () => {
       fs.seed(file('checkpoint'), line({ format: 1, generation: 4, snapshot: { queue: [{ id: 1 }] } }));
@@ -1326,6 +1532,9 @@ describe('PersistentQueue', () => {
       expect(fatal).not.toHaveBeenCalled();
       expect(errors).toHaveBeenCalledTimes(1);
       fs.crash();
+      // Stopped, writing nothing to the crashed disk: else its retry timer, and its failing writes of
+      // the 65 MiB id, run on into later tests, which then time out
+      await queue.close().catch(() => undefined);
       // Queued again at once rather than at its retry time: it runs again sooner, but isn't lost
       const after = await openQueue(fs.restart(), { paused: true });
       expect(after.getQueue().map(item => item.id.toString().length)).toEqual([id.length]);
@@ -1552,6 +1761,50 @@ describe('PersistentQueue', () => {
       expect(await fs.readdir(other)).toEqual([]);
     });
 
+    // The path as given is this user's own link, but where it leads, another user can change
+    test("refuses a directory whose real path goes through another user's directory", async () => {
+      const theirs = resolve('/srv/theirs');
+      fs.seed(join(theirs, 'q'));
+      fs.setAttributes(theirs, { uid: 2000, mode: 0o755 });
+      const link = resolve('/home/me/queue');
+      fs.seed(dirname(link));
+      fs.seedLink(link, join(theirs, 'q'));
+      await expect(PersistentQueue._open<Job>({ directory: link }, { fs })).rejects.toMatchObject({ code: 'EINSECURE', path: join(theirs, 'q') });
+      expect(await fs.readdir(join(theirs, 'q'))).toEqual([]);
+    });
+
+    // `..` is taken away by name before the path is checked or used, so the queue is where the checks
+    // looked. The system, which takes `..` after following a link, is never handed a path through
+    // `evil`, another user's link they could point at any of this user's directories.
+    test('opens a path with .. where it reads by name, never through the entry before the ..', async () => {
+      const tmp = resolve('/tmp');
+      fs.seed(tmp);
+      fs.setAttributes(tmp, { uid: 0, mode: 0o1777 });
+      const secret = resolve('/home/me/secret');
+      fs.seed(secret);
+      fs.seedLink(join(tmp, 'evil'), secret, 2000);
+      const given: string[] = [];
+      const recording = new Proxy(fs, {
+        get(target, key) {
+          const value = Reflect.get(target, key, target);
+          if (typeof value !== 'function')
+            return value;
+          return (...args: any[]) => {
+            given.push(...args.filter(arg => typeof arg === 'string'));
+            return value.apply(target, args);
+          };
+        },
+      });
+      const queue = await PersistentQueue._open<Job>({ directory: `${tmp}/evil/../q`, paused: true }, { fs: recording });
+      await queue.add({ id: 1 });
+      await queue.close();
+      expect(given.length).toBeGreaterThan(0);
+      expect(given.filter(file => file.split(/[\\/]/).includes('..') || file.includes('evil'))).toEqual([]);
+      expect(await fs.readdir(join(tmp, 'q'))).toContain(CHECKPOINT);
+      expect(await fs.readdir(secret)).toEqual([]);
+      expect(await fs.readdir(dirname(secret))).toEqual(['secret']);
+    });
+
     test("opens a directory whose parent this user can't read, and reopens it", async () => {
       fs.inject(operation => (operation.name === 'syncDir' && operation.path === dirname(QUEUE_DIR) ? fsError('EACCES', 'open', operation.path) : undefined));
       const queue = await openQueue(fs, { paused: true });
@@ -1606,13 +1859,18 @@ describe('PersistentQueue', () => {
     // which throws itself for an object with no prototype
     const unconvertible = () => Object.create(null);
 
-    test("a comparator throwing what can't be made a string as a retry comes back dead-letters the item", async () => {
+    // ProcessQueue compares the comparator's result with 0 itself, so a result whose conversion to a
+    // number throws did so from the retry's timer too, crashing the process
+    test.each([
+      ['throwing', () => { throw unconvertible(); }],
+      ['returning something whose number conversion throws', () => ({ valueOf: () => { throw unconvertible(); } })],
+    ])("a comparator %s what can't be made a string as a retry comes back dead-letters the item", async (_, armedResult) => {
       vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
       try {
         let armed = false;
         const comparator = (a: Job, b: Job) => {
           if (armed)
-            throw unconvertible();
+            return armedResult() as unknown as number;
           return (a.p ?? 0) - (b.p ?? 0);
         };
         const { runs, worker } = controlledWorker();
@@ -1681,8 +1939,7 @@ describe('PersistentQueue', () => {
         await settle();
         expect(runs).toHaveLength(1);
         // Without a turn between them: the item times out and is taken again, twice
-        vi.advanceTimersByTime(30);
-        vi.advanceTimersByTime(30);
+        vi.advanceTimersByTime(90);
         await settle();
         await settle();
         // The first run, and the last take's; not the one in between, which timed out unstarted
@@ -1692,6 +1949,20 @@ describe('PersistentQueue', () => {
       } finally {
         vi.useRealTimers();
       }
+    });
+
+    // 0.1.0 wrote a dead record's error as the error's message was, a number or nothing at all
+    test.each([['a number', 42], ['missing', undefined]])("opens a 0.1.0 journal whose dead record's error is %s", async (_, error) => {
+      fs.seed(join(QUEUE_DIR, 'checkpoint'), encodeRecord({ format: 1, generation: 0, snapshot: { queue: [] } }));
+      fs.seed(join(QUEUE_DIR, 'journal.0.log'), Buffer.concat([
+        encodeRecord({ op: 'put', item: { id: 1 }, at: 1 }),
+        encodeRecord({ op: 'take', ids: [1] }),
+        encodeRecord({ op: 'dead', item: { id: 1 }, error }),
+        encodeRecord({ op: 'put', item: { id: 2 }, at: 2 }),
+      ]));
+      const queue = await openQueue(fs, { paused: true });
+      expect([queue.getQueue(), queue.getDeadLetterQueue()]).toEqual([[{ id: 2 }], [{ id: 1 }]]);
+      await queue.close();
     });
 
     // A plain value thrown is still what the caller sees

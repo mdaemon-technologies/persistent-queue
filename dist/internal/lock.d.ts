@@ -2,10 +2,13 @@ import { type FileSystem } from './fileSystem.js';
 /** Thrown when another process, or this one, already has the queue directory open */
 export declare class LockedError extends Error {
     readonly directory: string;
-    readonly pid: number;
     readonly code = "ELOCKED";
-    /** @param opening - The process is still opening it too, rather than has it open */
-    constructor(directory: string, pid: number, opening?: boolean);
+    /** The process that has the directory open, or is opening it; none when the lock was lost */
+    readonly pid?: number;
+    /** Another process has the directory open, or is still opening it too */
+    constructor(directory: string, pid: number, state?: 'open' | 'opening');
+    /** Something kept removing this open's lock */
+    constructor(directory: string, pid: undefined, state: 'lost');
 }
 export interface Lock {
     /** Removes the lock file */
@@ -44,4 +47,4 @@ export declare function isProcessAlive(pid: number): boolean;
  * thread of it) or another live one, has it. A lock left by a dead process, or holding this
  * process's pid but another start (a restarted container often reuses its pid), is stale.
  */
-export declare function acquireLock(fs: FileSystem, directory: string, options?: LockOptions): Promise<Lock>;
+export declare function acquireLock(fs: Pick<FileSystem, 'open' | 'openRead' | 'readdir' | 'unlink'>, directory: string, options?: LockOptions): Promise<Lock>;

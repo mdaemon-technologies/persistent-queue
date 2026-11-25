@@ -1,4 +1,4 @@
-import { type FileSystem } from './fileSystem.js';
+import { type FileReader } from './fileSystem.js';
 /** What LineReader.next found */
 export type Line = 
 /** A line, without its newline; `end` is the offset just after the newline */
@@ -35,7 +35,7 @@ export declare class LineReader {
      * such as ENOENT, pass on.
      * @param chunk - Bytes read at a time, 1 MiB by default
      */
-    static open(fs: FileSystem, file: string, { chunk }?: {
+    static open(fs: FileReader, file: string, { chunk }?: {
         chunk?: number;
     }): Promise<LineReader>;
     /** The next line, keeping its bytes only if there are at most `limit` of them; undefined at the end */
@@ -51,7 +51,7 @@ export declare class LineReader {
  * @returns Its bytes, or undefined if it has more than `limit`
  * @throws {CorruptionError} If it isn't a regular file
  */
-export declare function readSmallFile(fs: FileSystem, file: string, limit: number): Promise<Uint8Array | undefined>;
+export declare function readSmallFile(fs: FileReader, file: string, limit: number): Promise<Uint8Array | undefined>;
 /** What decodeRecords found */
 export interface Decoded {
     records: unknown[];

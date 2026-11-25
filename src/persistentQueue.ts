@@ -1,16 +1,19 @@
 import ProcessQueue from '@mdaemon/process-queue';
 import type { EventHandler, Item, ItemID, ProcessQueueEvent, ProcessQueueEvents, ProcessQueueOptions } from '@mdaemon/process-queue';
-import path from 'node:path';
-import { encodeCheckpoint, readCheckpoint, writeCheckpoint } from './internal/checkpoint.js';
-import { CorruptionError, encodeJson, encodeRecord, safeString } from './internal/codec.js';
+import { writeCheckpoint } from './internal/checkpoint.js';
+import { encodeJson, encodeRecord, safeString } from './internal/codec.js';
+import { Compactor, DEFAULT_THRESHOLDS, type CompactionThresholds } from './internal/compactor.js';
 import { nodeFileSystem, type FileSystem } from './internal/fileSystem.js';
-import { FORMAT_VERSION, MAX_ITEM_BYTES, MAX_ITEM_DEPTH } from './internal/format.js';
-import { JournalWriter, readJournal } from './internal/journal.js';
-import { CHECKPOINT, CHECKPOINT_TEMP, checkDirectory, checkLinks, checkNotForeign, ensureDirectory, journalGenerations, journalName, listJournals, newestGeneration } from './internal/layout.js';
+import { FORMAT_VERSION } from './internal/format.js';
+import { EventRegistry, type AnyHandler } from './internal/events.js';
+import { JournalWriter } from './internal/journal.js';
+import { CHECKPOINT, checkDirectory, checkLinks, checkNotForeign, ensureDirectory, journalPath } from './internal/layout.js';
 import { QueueLimits } from './internal/limits.js';
+import { loadQueue, restoring } from './internal/loader.js';
 import { acquireLock, type Lock, type LockOptions } from './internal/lock.js';
-import { isItem, nestsWithin, putJson, recordEvents, type JournalRecord } from './internal/records.js';
-import { recover } from './internal/recovery.js';
+import { resolveOptions, toStored, type Resolved, type Stored } from './internal/options.js';
+import { asList, putJson, recordEvents, type JournalRecord } from './internal/records.js';
+import { handled } from './internal/promises.js';
 
 export { FORMAT_VERSION };
 export type { Item, ItemID };
@@ -28,6 +31,35 @@ export interface PersistentQueueOptions<T extends Item> extends Omit<ProcessQueu
   paused?: boolean;
   /** Called when an event handler throws, with the event's name; console.error by default */
   onListenerError?: (error: unknown, event: keyof PersistentQueueEvents<T>) => void;
+  /**
+   * Exceptions to the checks `open` makes on Linux and macOS of who could change the queue's
+   * directory or its path (EINSECURE), for containers and volumes whose owners and modes they
+   * refuse. Each lets more users change the queue: give only those your setup needs.
+   */
+  trust?: DirectoryTrust;
+}
+
+/** The exceptions to `open`'s directory checks that `trust` gives */
+export interface DirectoryTrust {
+  /**
+   * Users whose directories, files and links count as root's do: the queue's directory and those
+   * along its path may be theirs. For a tree another user owns (a volume mounted into a container
+   * that runs as root, a deploy user's), or 65534, as a user namespace (Flatpak, rootless Podman,
+   * LXC) shows the owners it doesn't map.
+   */
+  owners?: readonly number[];
+  /**
+   * Groups whose members may write the queue's directory, and link in those along its path the
+   * group can write. For a Kubernetes fsGroup: with its default policy, each mount makes the
+   * volume's directories writable by the group (mode 2770).
+   */
+  groups?: readonly number[];
+  /**
+   * Accepts directories other users can write, as the queue's directory and along its path. For a
+   * Kubernetes emptyDir, which every user can write (mode 0777, with no sticky bit), in a container
+   * whose users you trust. Directories other users own are still refused, unless in `owners`.
+   */
+  everyone?: boolean;
 }
 
 /** An item taken with take() or takeMany() */
@@ -53,7 +85,22 @@ export type PersistentQueueEvents<T extends Item> = ProcessQueueEvents<T> & {
   fatal: (error: unknown) => void;
   /** An automatic compaction failed; the queue goes on, and tries again later */
   compactionError: (error: unknown) => void;
+  /**
+   * Emitted once, just after open resolves, if the newest journal ended in a torn write, which open
+   * left out: a crash cut the last write short. Attach the handler as soon as open resolves.
+   */
+  tornWrite: (torn: TornWrite) => void;
 };
+
+/** The torn end of a journal that open left out */
+export interface TornWrite {
+  /** The journal's path */
+  file: string;
+  /** Where in it the torn end began */
+  offset: number;
+  /** How many bytes were left out */
+  bytes: number;
+}
 
 /** True if T is a union of more than one type */
 type IsUnion<U, All = U> = U extends unknown ? ([All] extends [U] ? false : true) : never;
@@ -66,11 +113,8 @@ export type PersistentQueueListener<T extends Item, E extends keyof PersistentQu
   IsUnion<E> extends false ? PersistentQueueEvents<T>[E] : (...args: unknown[]) => void;
 
 /** The events PersistentQueue emits itself, rather than ProcessQueue */
-type OwnEvent = 'fatal' | 'compactionError';
-const OWN_EVENTS: readonly string[] = ['fatal', 'compactionError'] satisfies OwnEvent[];
-
-// eslint-disable-next-line @typescript-eslint/no-explicit-any -- a registry of handlers of every event's signature
-type AnyHandler = (...args: any[]) => void;
+type OwnEvent = 'fatal' | 'compactionError' | 'tornWrite';
+const OWN_EVENTS: readonly string[] = ['fatal', 'compactionError', 'tornWrite'] satisfies OwnEvent[];
 
 /**
  * What tests can replace. Not part of the API.
@@ -85,120 +129,7 @@ export interface Internals {
   compactRecords?: number;
 }
 
-const COMPACT_BYTES = 16 * 1024 * 1024;
-const COMPACT_RECORDS = 100_000;
-/** After an automatic compaction fails, the next waits this long, doubling to the maximum */
-const COMPACT_BACKOFF_MIN = 1000;
-const COMPACT_BACKOFF_MAX = 60_000;
-
-/** Marks a promise as handled; a caller that awaits it still sees the rejection */
-function handled<V>(promise: Promise<V>): Promise<V> {
-  promise.catch(() => undefined);
-  return promise;
-}
-
-type Resolved<T extends Item> = {
-  directory: string;
-  worker?: (item: T) => Promise<void> | void;
-  paused: boolean;
-  maxSize: number;
-  overflowStrategy: NonNullable<ProcessQueueOptions<T>['overflowStrategy']>;
-  emplace: boolean;
-  /** Passed to ProcessQueue as given */
-  queueOptions: Omit<PersistentQueueOptions<T>, 'directory' | 'worker' | 'paused'>;
-};
-
-/** Checks the options before anything touches the disk; ProcessQueue checks its own */
-function resolveOptions<T extends Item>(options: PersistentQueueOptions<T>): Resolved<T> {
-  if (typeof options !== 'object' || options === null)
-    throw new TypeError('PersistentQueue: options must be an object');
-  const { directory, worker, paused = false, ...queueOptions } = options;
-  if (typeof directory !== 'string' || directory === '')
-    throw new TypeError('PersistentQueue: options.directory must be a non-empty string');
-  if (worker !== undefined && typeof worker !== 'function')
-    throw new TypeError('PersistentQueue: options.worker must be a function when given');
-  // ProcessQueue validates its options as it is constructed
-  new ProcessQueue<T>({ ...queueOptions, worker });
-  const { comparator, retryDelay } = queueOptions;
-  if (comparator)
-    queueOptions.comparator = (a, b) => convertible(() => comparator(a, b));
-  if (typeof retryDelay === 'function')
-    queueOptions.retryDelay = attempt => convertible(() => Number(retryDelay(attempt)));
-  return {
-    directory: path.resolve(directory),
-    worker,
-    paused,
-    maxSize: queueOptions.maxSize ?? 1000,
-    overflowStrategy: queueOptions.overflowStrategy ?? 'reject',
-    emplace: queueOptions.emplace ?? false,
-    queueOptions,
-  };
-}
-
-/**
- * Runs a user function ProcessQueue calls, rethrowing what it throws, unless String can't convert it
- * (an object with no prototype, say): that becomes an Error. ProcessQueue makes an Error of a
- * comparator's or retryDelay's throw with Error(String(value)), which would throw in turn, and leave
- * an item in process for good, lose it from memory, or, in a retry timer, crash the process.
- */
-function convertible<V>(run: () => V): V {
-  try {
-    return run();
-  } catch (error) {
-    try {
-      String(error);
-    } catch {
-      throw new Error(safeString(error));
-    }
-    throw error;
-  }
-}
-
-/** An item as it is stored, and the JSON it was parsed from */
-interface Stored<T extends Item> {
-  item: T;
-  json: string;
-}
-
-/**
- * An item as it is stored: its JSON form, so the queue in memory and on disk always agree.
- * @throws {TypeError} If JSON can't encode it, its JSON form has no valid id, is over
- * MAX_ITEM_BYTES, or nests more than MAX_ITEM_DEPTH levels deep
- */
-function toStored<T extends Item>(item: T): Stored<T> {
-  let json: string;
-  try {
-    json = JSON.stringify(item) ?? 'null';
-  } catch (error) {
-    throw new TypeError(`PersistentQueue: the item can't be stored as JSON: ${(error as Error).message}`, { cause: error });
-  }
-  if (Buffer.byteLength(json) > MAX_ITEM_BYTES)
-    throw new TypeError(`PersistentQueue: the item's JSON is over ${MAX_ITEM_BYTES / 1024 / 1024} MiB`);
-  // JSON.parse is iterative: it reads back whatever JSON.stringify wrote
-  const stored: unknown = JSON.parse(json);
-  if (!isItem(stored))
-    throw new TypeError('PersistentQueue: an item must be an object whose JSON form has a valid id (a non-empty string or a finite number)');
-  // Deeper items overflow the stack when copied: the queue could never be compacted, closed or opened again
-  if (!nestsWithin(stored, MAX_ITEM_DEPTH))
-    throw new TypeError(`PersistentQueue: the item is nested more than ${MAX_ITEM_DEPTH} levels deep`);
-  return { item: stored as T, json };
-}
-
 const CLOSED = 'The queue is closed';
-
-/**
- * Runs a step of restoring the queue, naming the directory in any error but a CorruptionError
- * (which names its file): the comparator's, or ProcessQueue's own checks of the restored snapshot
- */
-function restoring<V>(directory: string, step: () => V): V {
-  try {
-    return step();
-  } catch (error) {
-    if (error instanceof CorruptionError)
-      throw error;
-    throw new Error(`PersistentQueue: can't restore the queue in ${directory}: ${(error as Error)?.message ?? String(error)}`, { cause: error });
-  }
-}
 
 /**
  * A durable job queue: a ProcessQueue whose every change is written to a journal on disk before
@@ -207,12 +138,8 @@ function restoring<V>(directory: string, step: () => V): V {
 export class PersistentQueue<T extends Item> {
   private state: 'open' | 'closing' | 'closed' = 'open';
   private closing?: Promise<void>;
-  /** The compaction running now; callers share it */
-  private compacting?: Promise<void>;
-  private compactionScheduled = false;
-  private compactionBackoff = 0;
-  /** Tries an automatic compaction again, after one failed; none starts meanwhile */
-  private compactionRetry?: ReturnType<typeof setTimeout>;
+  /** Compacts, and owns the generations of the checkpoint and journal files */
+  private readonly compactor: Compactor;
   /** The disk failure that stopped the queue, if one did */
   private failure?: { error: unknown };
   /**
@@ -223,11 +150,8 @@ export class PersistentQueue<T extends Item> {
   /** Checks for runs past processingTimeout */
   private timer?: ReturnType<typeof setInterval>;
   private recording = true;
-  /**
-   * The user's handlers of each event, on() ones and once() ones. Each registration has a token, so
-   * a handler removed and added again during an emit counts as a new one, as in ProcessQueue.
-   */
-  private readonly registry = new Map<string, { on: Map<AnyHandler, symbol>; once: Map<AnyHandler, symbol> }>();
+  /** The user's handlers of each event */
+  private readonly events: EventRegistry;
   /** Set while close() clears up, so no user handler sees it */
   private silenced = false;
   /** The current lease of each taken item; one that is gone, or replaced, is stale */
@@ -246,6 +170,8 @@ export class PersistentQueue<T extends Item> {
   private clears = 0;
   /** The clear() count when each item was last taken: a take leases only what no clear has released since */
   private readonly takenAt = new WeakMap<T, number>();
+  /** The current worker run of each item, until it times out: a run that timed out before it started doesn't start */
+  private readonly currentRuns = new Map<ItemID, object>();
   /** User worker runs, including the time each waits for its take to reach the disk */
   private readonly running = new Set<Promise<void>>();
   /** Expired ids whose delete record was written early, before an 'expired' listener's put of the id; their own is skipped */
@@ -256,15 +182,24 @@ export class PersistentQueue<T extends Item> {
   private watched?: Promise<void>;
 
   private constructor(
-    private readonly fs: FileSystem,
+    fs: FileSystem,
     private readonly options: Resolved<T>,
     private readonly queue: ProcessQueue<T>,
     private readonly journal: JournalWriter,
-    private generation: number,
+    generation: number,
     private readonly limits: QueueLimits<T>,
     private readonly lock: Lock,
-    private readonly thresholds: { bytes: number; records: number },
-  ) {}
+    thresholds: CompactionThresholds,
+  ) {
+    this.events = new EventRegistry(options.queueOptions.onListenerError as ((error: unknown, event: string) => void) | undefined);
+    this.compactor = new Compactor(fs, options.directory, journal, generation, thresholds, {
+      snapshot: () => this.queue.serialize(),
+      failure: () => this.failure,
+      fail: error => this.fail(error),
+      isOpen: () => this.state === 'open',
+      onError: error => this.emit('compactionError', error),
+    });
+  }
 
   /**
    * Opens a queue directory, making it if needed, and recovers the queue it holds. Processing
@@ -281,15 +216,19 @@ export class PersistentQueue<T extends Item> {
   static async _open<T extends Item>(options: PersistentQueueOptions<T>, internals: Internals = {}): Promise<PersistentQueue<T>> {
     const given = resolveOptions(options);
     const fs = internals.fs ?? nodeFileSystem;
-    // Before anything is made through a planted link, and again once the directory exists, before it
-    // is resolved to wherever such a link points
-    await checkLinks(fs, given.directory);
+    // The path is checked before anything is made through a link already planted in it, and again
+    // once the directory exists: a link planted in the time between can only have had empty
+    // directories made through it, and is refused before the path is resolved to where it points.
+    const { trust } = given;
+    await checkLinks(fs, given.directory, { trust });
     await ensureDirectory(fs, given.directory);
-    await checkLinks(fs, given.directory, { mustExist: true });
-    // Resolved once, then checked and used: a link repointed later can't move the queue
+    await checkLinks(fs, given.directory, { mustExist: true, trust });
+    // Resolved once, then checked and used: a link repointed later can't move the queue. Where a link
+    // of this user's leads is checked too.
     const directory = await fs.realpath(given.directory);
+    await checkLinks(fs, directory, { mustExist: true, trust });
     const resolved = { ...given, directory };
-    await checkDirectory(fs, directory);
+    await checkDirectory(fs, directory, trust);
     // Before the lock too: taking a foreign directory's `lock` over would delete it
     const names = await fs.readdir(directory);
     checkNotForeign(directory, names, names.includes(CHECKPOINT));
@@ -297,26 +236,31 @@ export class PersistentQueue<T extends Item> {
     let queue: ProcessQueue<T> | undefined;
     let journal: JournalWriter | undefined;
     try {
-      const { snapshot, generation: last } = await PersistentQueue.load<T>(fs, resolved);
+      const { snapshot, generation: last, torn } = await loadQueue<T>(fs, directory, resolved.queueOptions);
       // The queue needs its worker before the PersistentQueue that runs it exists; nothing runs until then
       const owner: { queue?: PersistentQueue<T> } = {};
       const worker = resolved.worker && ((item: T) => owner.queue!.work(item));
       queue = restoring(directory, () => ProcessQueue.deserialize<T>(snapshot, { ...resolved.queueOptions, maxSize: Infinity, worker }));
       // Restored retries have live timers; paused, one that fires starts no unrecorded work
       queue.pause();
-      const limits = new QueueLimits(queue, { ...resolved, comparator: resolved.queueOptions.comparator });
+      // An item being admitted, evicted before it was queued, was never recorded: only its 'removed' is emitted
+      const onEvictIncoming = (item: T) => owner.queue!.deliver('removed', [item]);
+      const limits = new QueueLimits(queue, { ...resolved, comparator: resolved.queueOptions.comparator, onEvictIncoming });
       limits.restore(snapshot);
 
       // A fresh generation: the recovered state becomes its checkpoint, and a new journal follows it
       const generation = last + 1;
       // Encoded before the first await, as the snapshot is now
       await writeCheckpoint(fs, directory, { generation, snapshot: queue.serialize() });
-      journal = await JournalWriter.open(fs, path.join(directory, journalName(generation)));
-      const thresholds = { bytes: internals.compactBytes ?? COMPACT_BYTES, records: internals.compactRecords ?? COMPACT_RECORDS };
+      journal = await JournalWriter.open(fs, journalPath(directory, generation));
+      const thresholds = { bytes: internals.compactBytes ?? DEFAULT_THRESHOLDS.bytes, records: internals.compactRecords ?? DEFAULT_THRESHOLDS.records };
       const self = new PersistentQueue(fs, resolved, queue, journal, generation, limits, lock, thresholds);
       owner.queue = self;
-      await self.deleteOldFiles();
+      await self.compactor.deleteOldFiles();
       self.start();
+      // After open resolves, so a handler attached then hears it
+      if (torn)
+        setImmediate(() => self.emit('tornWrite', torn));
       return self;
     } catch (error) {
       queue?.clear();
@@ -324,45 +268,6 @@ export class PersistentQueue<T extends Item> {
       await lock.release().catch(() => undefined);
       throw error;
     }
-  }
-
-  /** Recovers the snapshot the directory holds, and the highest generation in it (-1 for none) */
-  private static async load<T extends Item>(fs: FileSystem, options: Resolved<T>) {
-    const { directory } = options;
-    const checkpoint = await readCheckpoint(fs, directory);
-    const names = await fs.readdir(directory);
-    const generations = journalGenerations(names);
-    const checkpointFile = path.join(directory, CHECKPOINT);
-    if (!checkpoint && generations.length > 0)
-      throw new CorruptionError(checkpointFile, 'the checkpoint is missing, but journals exist');
-    // Again under the lock, in case a file came since the check before it
-    checkNotForeign(directory, names, checkpoint !== undefined);
-    const base = checkpoint?.generation ?? 0;
-    const replayed = generations.filter(generation => generation >= base);
-    const journals: { file: string; records: unknown[] }[] = [];
-    for (const [index, generation] of replayed.entries()) {
-      const file = path.join(directory, journalName(generation));
-      // Journal `base` may be missing when nothing follows it: a crash before it was created
-      if (generation !== base + index)
-        throw new CorruptionError(file, `journal ${base + index} is missing`);
-      const { records, validLength, size } = await readJournal(fs, file);
-      // Only the newest journal can have a torn write: rotation finishes the old one first
-      if (validLength < size && index < replayed.length - 1)
-        throw new CorruptionError(file, 'a journal before the newest has a damaged end', { offset: validLength });
-      journals.push({ file, records });
-    }
-    const snapshot = restoring(directory, () => recover<T>({
-      checkpoint: checkpoint && { file: checkpointFile, snapshot: checkpoint.snapshot },
-      journals,
-      options: options.queueOptions,
-    }));
-    // No limit check: taken items are unbounded, and come back to the queue after a restart. The
-    // inner queue has no limit, so nothing is dropped; new adds wait until the queue drains.
-    // An item in process when the queue stopped was interrupted: its worker run, or its taker, is
-    // gone. It goes back to the front of the queue, as deserialize does with a worker, also for a
-    // queue without one.
-    const restored = { ...snapshot, queue: [...snapshot.inProcess, ...snapshot.queue], inProcess: [] };
-    return { snapshot: restored, generation: newestGeneration(checkpoint?.generation, generations) };
   }
 
   /**
@@ -374,7 +279,7 @@ export class PersistentQueue<T extends Item> {
     // When each item is taken, before any user listener can clear it. Not when take() starts:
     // ProcessQueue expires items first, and a clear by an 'expired' listener comes before the take.
     this.queue.on('processing', taken => {
-      for (const item of Array.isArray(taken) ? taken : [taken])
+      for (const item of asList(taken))
         this.takenAt.set(item, this.clears);
     });
     // A lease is stale once its item finished, timed out, or was cleared
@@ -387,6 +292,7 @@ export class PersistentQueue<T extends Item> {
     // ProcessQueue only releases a timed-out item; it goes back in the queue
     this.queue.on('timeout', item => {
       this.leases.delete(item.id);
+      this.currentRuns.delete(item.id);
       this.requeue(item);
     });
     const timeout = this.options.queueOptions.processingTimeout ?? 0;
@@ -537,19 +443,15 @@ export class PersistentQueue<T extends Item> {
     return {
       item: structuredClone(item),
       ack: async () => {
-        this.checkOpen();
-        if (this.leases.get(id) !== token)
+        if (!this.endLease(id, token))
           return false;
-        this.leases.delete(id);
         this.queue.doneProcessing(id);
         await this.durable();
         return true;
       },
       release: async () => {
-        this.checkOpen();
-        if (this.leases.get(id) !== token)
+        if (!this.endLease(id, token))
           return false;
-        this.leases.delete(id);
         // ProcessQueue has no way to put an in-process item back, so it is released, then queued.
         // The release's ack isn't recorded: the put for an in-process id stands for both, in one
         // record a torn write can't split. Paused meanwhile, the queue starts no worker when the
@@ -579,6 +481,19 @@ export class PersistentQueue<T extends Item> {
         return true;
       },
     };
+  }
+
+  /**
+   * Ends a lease, if it is the item's current one
+   * @returns False if it is stale
+   * @throws Unless the queue is open, or closing with workers still running
+   */
+  private endLease(id: ItemID, token: object): boolean {
+    this.checkOpen();
+    if (this.leases.get(id) !== token)
+      return false;
+    this.leases.delete(id);
+    return true;
   }
 
   /** Copies of the queued items, in processing order */
@@ -612,7 +527,7 @@ export class PersistentQueue<T extends Item> {
 
   /**
    * Registers a handler for an event: ProcessQueue's (typed as its ProcessQueueEvents), or
-   * 'fatal' or 'compactionError'. Registering a handler again changes nothing; on() and once()
+   * 'fatal', 'compactionError' or 'tornWrite'. Registering a handler again changes nothing; on() and once()
    * registrations are separate, as in ProcessQueue.
    */
   on<E extends keyof PersistentQueueEvents<T>>(event: E, handler: PersistentQueueListener<T, E>): void {
@@ -626,49 +541,24 @@ export class PersistentQueue<T extends Item> {
 
   /** Removes a handler registered with on() or once(), or both */
   off<E extends keyof PersistentQueueEvents<T>>(event: E, handler: PersistentQueueListener<T, E>): void {
-    const registered = this.registry.get(event);
-    registered?.on.delete(handler as AnyHandler);
-    registered?.once.delete(handler as AnyHandler);
+    this.events.remove(event, handler as AnyHandler);
   }
 
   private listen(mode: 'on' | 'once', event: string, handler: AnyHandler): void {
-    let registered = this.registry.get(event);
-    if (!registered) {
-      registered = { on: new Map(), once: new Map() };
-      this.registry.set(event, registered);
-      // One listener per ProcessQueue event, after the queue's own, delivers it to the user's handlers
-      if (!OWN_EVENTS.includes(event))
-        this.queue.on(event as ProcessQueueEvent, ((...args: unknown[]) => this.deliver(event, args)) as EventHandler<T>);
-    }
-    if (!registered[mode].has(handler))
-      registered[mode].set(handler, Symbol(event));
+    // One listener per ProcessQueue event, after the queue's own, delivers it to the user's handlers
+    if (this.events.add(mode, event, handler) && !OWN_EVENTS.includes(event))
+      this.queue.on(event as ProcessQueueEvent, ((...args: unknown[]) => this.deliver(event, args)) as EventHandler<T>);
   }
 
-  /**
-   * Calls an event's handlers as ProcessQueue's own event bus does: the on() handlers, then the
-   * once() ones; a handler added during the emit is first called on the next one, and one removed
-   * during it isn't called. Each handler's error goes to onListenerError, and the others still run.
-   */
+  /** Calls an event's handlers, unless it is one the user's handlers don't see */
   private deliver(event: string, args: unknown[]): void {
-    const registered = this.registry.get(event);
-    if (!registered || this.silenced || this.hidden(event, args))
+    if (!this.events.has(event) || this.silenced || this.hidden(event, args))
       return;
     // After a disk failure nothing is saved, and a worker it stopped would be reported as failed:
     // only the queue's own events are emitted
     if (this.failure && !OWN_EVENTS.includes(event))
       return;
-    const always = [...registered.on];
-    const once = [...registered.once];
-    for (const [handler, token] of always) {
-      if (registered.on.get(handler) === token)
-        this.call(event, handler, args);
-    }
-    for (const [handler, token] of once) {
-      if (registered.once.get(handler) !== token)
-        continue;
-      registered.once.delete(handler);
-      this.call(event, handler, args);
-    }
+    this.events.emit(event, args);
   }
 
   /**
@@ -687,23 +577,13 @@ export class PersistentQueue<T extends Item> {
       return false;
     if (this.releasing.size > 0)
       return true;
-    if (!this.limits.evicting)
+    if (!this.limits.evicting) {
+      // Emitted for real: the copy hidden while an eviction ran isn't emitted again
+      this.hiddenWhileEvicting.delete(event);
       return false;
+    }
     this.hiddenWhileEvicting.add(event);
     return true;
-  }
-
-  private call(event: string, handler: AnyHandler, args: unknown[]): void {
-    try {
-      handler(...args);
-    } catch (listenerError) {
-      const report = this.options.queueOptions.onListenerError ?? ((thrown: unknown) => console.error(`PersistentQueue: "${event}" listener threw`, thrown));
-      try {
-        report(listenerError, event as keyof PersistentQueueEvents<T>);
-      } catch {
-        // The reporter failed too; there is nowhere left to report it
-      }
-    }
   }
 
   /**
@@ -714,7 +594,7 @@ export class PersistentQueue<T extends Item> {
   private quietly(event: 'paused' | 'resumed', change: () => void): void {
     // Only if a user handler would see it: else the flag would outlast the emit, and could hide a
     // listener's own pause or resume, by a handler it registered meanwhile
-    this.quietEvent = this.registry.has(event) ? event : undefined;
+    this.quietEvent = this.events.has(event) ? event : undefined;
     try {
       change();
     } finally {
@@ -723,8 +603,8 @@ export class PersistentQueue<T extends Item> {
   }
 
   /** Calls the handlers of one of the queue's own events */
-  private emit(event: OwnEvent, error: unknown): void {
-    this.deliver(event, [error]);
+  private emit(event: OwnEvent, value: unknown): void {
+    this.deliver(event, [value]);
   }
 
   /**
@@ -733,80 +613,7 @@ export class PersistentQueue<T extends Item> {
    * write rejects but isn't fatal; a failed journal is, as always.
    */
   compact(): Promise<void> {
-    try {
-      this.checkOpen(false);
-    } catch (error) {
-      return handled(Promise.reject(error));
-    }
-    return this.compaction();
-  }
-
-  private compaction(): Promise<void> {
-    this.compacting ??= handled(this.compactNow().finally(() => { this.compacting = undefined; }));
-    return this.compacting;
-  }
-
-  private async compactNow(): Promise<void> {
-    // Together and synchronously, so no record falls between the snapshot and the new journal. The
-    // snapshot is encoded now, as it is, rather than copied: a copy overflows the stack for deep items.
-    const generation = this.generation + 1;
-    const checkpoint = encodeCheckpoint({ generation, snapshot: this.queue.serialize() });
-    const rotated = this.journal.rotate(path.join(this.options.directory, journalName(generation)));
-    this.generation = generation;
-    try {
-      await rotated;
-    } catch (error) {
-      this.fail(error);
-      throw error;
-    }
-    // Until this is on disk, the previous checkpoint and journals still hold everything. Once the
-    // journal fails, nothing more is written: the old files stay as they are.
-    await writeCheckpoint(this.fs, this.options.directory, checkpoint, { abort: () => this.failure });
-    if (this.failure)
-      throw this.failure.error;
-    await this.deleteOldFiles();
-    // A compaction that failed needs no retry now
-    this.compactionBackoff = 0;
-    clearTimeout(this.compactionRetry);
-    this.compactionRetry = undefined;
-  }
-
-  /** Starts a compaction soon, outside ProcessQueue's event, if the journal has grown enough */
-  private scheduleCompaction(): void {
-    if (this.compactionScheduled || this.compacting || this.compactionRetry || this.state !== 'open' || this.failure)
-      return;
-    if (this.journal.bytes < this.thresholds.bytes && this.journal.records < this.thresholds.records)
-      return;
-    this.compactionScheduled = true;
-    setImmediate(() => {
-      this.compactionScheduled = false;
-      this.autoCompact();
-    });
-  }
-
-  /**
-   * Compacts, unless the queue stopped. One that fails is tried again on a timer, after a second,
-   * then after waits that double, up to a minute; the old journals hold everything meanwhile.
-   */
-  private autoCompact(): void {
-    if (this.state !== 'open' || this.failure)
-      return;
-    this.compaction().catch(error => {
-      // A failed rotation is the journal failing, which is fatal and reported as such
-      if (this.failure)
-        return;
-      // Not while closing: close() is writing a checkpoint itself
-      if (this.state === 'open') {
-        this.compactionBackoff = Math.min(COMPACT_BACKOFF_MAX, Math.max(COMPACT_BACKOFF_MIN, this.compactionBackoff * 2));
-        this.compactionRetry = setTimeout(() => {
-          this.compactionRetry = undefined;
-          this.autoCompact();
-        }, this.compactionBackoff);
-        // The timer alone shouldn't keep the process alive
-        this.compactionRetry.unref?.();
-      }
-      this.emit('compactionError', error);
-    });
+    return this.unlessClosed(() => this.compactor.compact());
   }
 
   /**
@@ -814,12 +621,17 @@ export class PersistentQueue<T extends Item> {
    * or closes first, since a stopped queue may never become idle.
    */
   onIdle(): Promise<void> {
+    return this.unlessClosed(() => this.idle());
+  }
+
+  /** Runs what would start work or wait for it, or rejects as checkOpen(false) throws */
+  private unlessClosed(run: () => Promise<void>): Promise<void> {
     try {
       this.checkOpen(false);
     } catch (error) {
       return handled(Promise.reject(error));
     }
-    return this.idle();
+    return run();
   }
 
   private idle(): Promise<void> {
@@ -871,13 +683,14 @@ export class PersistentQueue<T extends Item> {
     this.state = 'closing';
     this.end(new Error(CLOSED));
     clearInterval(this.timer);
-    clearTimeout(this.compactionRetry);
-    this.compactionRetry = undefined;
+    this.compactor.stopRetrying();
     this.queue.pause();
-    await this.compacting?.catch(() => undefined);
+    await this.compactor.idle();
     while (this.running.size > 0)
       await Promise.allSettled([...this.running]);
     this.recording = false;
+    // close() writes a checkpoint of its own
+    this.compactor.dropUnwritten();
     try {
       // After a failure the journal can't be trusted: nothing more is written
       if (this.failure) {
@@ -885,10 +698,7 @@ export class PersistentQueue<T extends Item> {
         return;
       }
       await this.journal.close();
-      const generation = this.generation + 1;
-      await writeCheckpoint(this.fs, this.options.directory, { generation, snapshot: this.queue.serialize() });
-      this.generation = generation;
-      await this.deleteOldFiles();
+      await this.compactor.writeFinal();
     } finally {
       // Clears ProcessQueue's retry timers, which would keep the process alive; no user handler sees it
       this.silenced = true;
@@ -910,15 +720,18 @@ export class PersistentQueue<T extends Item> {
 
   /**
    * The wrapped worker: the user's runs only once the take is on disk, with a copy of the item, and
-   * not at all if a clear() took the item away meanwhile. What it throws that isn't an Error becomes
+   * not at all if a clear() took the item away meanwhile, or it timed out. What it throws that isn't an Error becomes
    * one here, as ProcessQueue would make it with Error(String(value)): String can throw, and
    * ProcessQueue would then leave the item in process for good.
    */
   private work(item: T): Promise<void> {
     const clears = this.clears;
+    const token = {};
+    this.currentRuns.set(item.id, token);
     const run = (async () => {
       await this.durable();
-      if (this.clears !== clears)
+      // Cleared, or timed out (and maybe taken again) while its take was being written
+      if (this.clears !== clears || this.currentRuns.get(item.id) !== token)
         return;
       try {
         await this.options.worker!(structuredClone(item));
@@ -927,7 +740,11 @@ export class PersistentQueue<T extends Item> {
       }
     })();
     this.running.add(run);
-    const forget = () => { this.running.delete(run); };
+    const forget = () => {
+      this.running.delete(run);
+      if (this.currentRuns.get(item.id) === token)
+        this.currentRuns.delete(item.id);
+    };
     run.then(forget, forget);
     return run;
   }
@@ -983,15 +800,17 @@ export class PersistentQueue<T extends Item> {
       this.write({ op: 'delete', id });
       this.deletedEarly.add(id);
     }
-    const present = () => this.queue.has(id) || this.queue.isProcessing(id);
-    const before = present();
+    const before = this.limits.present(id);
     const clears = this.clears;
     if (!this.limits.admit(stored.item))
       return false;
+    // A 'removed' listener's add evicted it, as ProcessQueue's would, which has it in by then
+    if (this.limits.wasEvicted(stored.item))
+      return true;
     // ProcessQueue emits 'removed' once the new item is in. So if a 'removed' listener added the id
     // while admit() evicted for it, that add updated the item, and the listener's item stands; if it
     // cleared the queue, it cleared the item too.
-    if ((!before && present()) || this.clears !== clears)
+    if ((!before && this.limits.present(id)) || this.clears !== clears)
       return true;
     return this.queueStored(stored);
   }
@@ -1061,7 +880,7 @@ export class PersistentQueue<T extends Item> {
       this.fail(error);
       return;
     }
-    this.scheduleCompaction();
+    this.compactor.schedule();
   }
 
   /**
@@ -1076,16 +895,6 @@ export class PersistentQueue<T extends Item> {
     this.queue.pause();
     this.emit('fatal', error);
     void this.close();
-  }
-
-  /** Deletes the journals before the current generation, and a leftover checkpoint temp file */
-  private async deleteOldFiles(): Promise<void> {
-    const { directory } = this.options;
-    // Best effort: what's left is deleted next time
-    const old = (await listJournals(this.fs, directory).catch(() => [])).filter(generation => generation < this.generation);
-    for (const file of [...old.map(journalName), CHECKPOINT_TEMP]) {
-      await this.fs.unlink(path.join(directory, file)).catch(() => undefined);
-    }
   }
 
   /**

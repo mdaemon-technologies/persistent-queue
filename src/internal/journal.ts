@@ -1,9 +1,10 @@
 // The journal: the write-ahead log of changes since the last checkpoint, one record line per change.
 import path from 'node:path';
 import { encodeRecord } from './codec.js';
-import { closeQuietly, type FileHandle, type FileSystem } from './fileSystem.js';
+import { closeQuietly, type FileHandle, type FileReader, type FileSystem } from './fileSystem.js';
 import { MAX_BATCH_BYTES, MAX_LINE_BYTES } from './format.js';
 import { LineReader, decodeRecords, type Decoded } from './lineReader.js';
+import { handled } from './promises.js';
 
 /**
  * Reads a journal's records, a chunk at a time. A torn write at the end is left out, and
@@ -12,22 +13,13 @@ import { LineReader, decodeRecords, type Decoded } from './lineReader.js';
  * else, a line longer than MAX_LINE_BYTES included, throws CorruptionError, and so does a journal
  * that isn't a regular file.
  */
-export async function readJournal(fs: FileSystem, file: string): Promise<Decoded> {
+export async function readJournal(fs: FileReader, file: string): Promise<Decoded> {
   const reader = await LineReader.open(fs, file);
   try {
     return await decodeRecords(reader, file, MAX_LINE_BYTES, MAX_BATCH_BYTES);
   } finally {
     await closeQuietly(reader);
   }
-}
-
-/**
- * Marks a promise as handled, so a caller that doesn't await it (an event listener, say) can't
- * cause an unhandled rejection; a caller that does still sees the rejection.
- */
-function handled<T>(promise: Promise<T>): Promise<T> {
-  promise.catch(() => undefined);
-  return promise;
 }
 
 /** A promise, already handled, and the means to settle it */
@@ -50,6 +42,9 @@ interface Batch {
   bytes: number;
   done: Deferred;
 }
+
+/** What the writer does with the file system: create journal files, and make their names durable */
+type JournalFiles = Pick<FileSystem, 'open' | 'syncDir'>;
 
 /** Records waiting to be written to one journal file */
 interface Segment {
@@ -78,7 +73,7 @@ export class JournalWriter {
   /** The newest append's promise */
   private last: Promise<void> = Promise.resolve();
 
-  private constructor(private readonly fs: FileSystem, private handle: FileHandle, file: string) {
+  private constructor(private readonly fs: JournalFiles, private handle: FileHandle, file: string) {
     this.segments = [{ file, batches: [] }];
   }
 
@@ -88,7 +83,7 @@ export class JournalWriter {
    * changes in order). A journal is always new: if anything exists at `file`, a link included,
    * this fails with EEXIST and leaves it alone.
    */
-  static async open(fs: FileSystem, file: string): Promise<JournalWriter> {
+  static async open(fs: JournalFiles, file: string): Promise<JournalWriter> {
     const handle = await fs.open(file, 'wx');
     try {
       await fs.syncDir(path.dirname(file));
@@ -151,7 +146,7 @@ export class JournalWriter {
    * the writer. Batches settle in order, so the last batch's promise stands for all of them.
    */
   sync(): Promise<void> {
-    return this.failed ? handled(Promise.reject(this.error)) : this.last;
+    return this.failed ? this.rejection() : this.last;
   }
 
   /**
@@ -193,11 +188,16 @@ export class JournalWriter {
     }
   }
 
+  /** A promise, already handled, rejected with `error`: by default, the failure that stopped the writer */
+  private rejection(error: unknown = this.error): Promise<void> {
+    return handled(Promise.reject(error));
+  }
+
   private refusal(): Promise<void> | undefined {
     if (this.failed)
-      return handled(Promise.reject(this.error));
+      return this.rejection();
     if (this.closing)
-      return handled(Promise.reject(new Error('The journal is closed')));
+      return this.rejection(new Error('The journal is closed'));
     return undefined;
   }
 

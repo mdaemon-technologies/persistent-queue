@@ -1,9 +1,13 @@
+/** The newline that ends every record line */
+export declare const LF = 10;
 /**
  * Encodes a value as one record line. Throws a TypeError for a value JSON cannot encode:
  * undefined, a function or symbol, a BigInt, or a cycle; and for a line longer than
  * MAX_LINE_BYTES, which every reader would take for damage.
  */
 export declare function encodeRecord(value: unknown): Buffer;
+/** Whether a record of this JSON fits in a line, with its checksum and newline */
+export declare function fitsInLine(json: string): boolean;
 /**
  * The record line of a value's JSON, as JSON.stringify wrote it (the caller vouches for that).
  * Throws a TypeError for a line longer than MAX_LINE_BYTES.

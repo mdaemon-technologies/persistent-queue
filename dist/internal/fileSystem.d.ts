@@ -26,6 +26,8 @@ export interface FileStat {
     mode: number;
     /** The owner's user id */
     uid: number;
+    /** The owning group's id */
+    gid: number;
 }
 /** A FileStat of the path itself, a link included */
 export interface LinkStat extends FileStat {
@@ -62,14 +64,21 @@ export interface FileSystem {
     /** Makes the directory's entries (creates, renames, unlinks) durable. A no-op on Windows. */
     syncDir(dir: string): Promise<void>;
 }
+/** What reads files: each module asks only for the file operations it uses */
+export type FileReader = Pick<FileSystem, 'openRead'>;
 /** The `code` of a Node file system error, or undefined. */
 export declare function errorCode(error: unknown): string | undefined;
+/** Ignores ENOENT, as from removing a file already gone; rethrows anything else */
+export declare function ignoreMissing(error: unknown): void;
 /** Closes a handle after a failure, when its own errors no longer matter. */
 export declare function closeQuietly(handle: {
     close(): Promise<void>;
 }): Promise<void>;
 /** The error openRead fails with for anything but a regular file */
 export declare function notRegularFile(file: string): Error;
+/** Mode of the files and directories the queue creates: their owner's only */
+export declare const FILE_MODE = 384;
+export declare const DIRECTORY_MODE = 448;
 /** The FileSystem backed by node:fs, for a platform (process.platform by default). */
 export declare function createNodeFileSystem(platform?: string): FileSystem;
 /**

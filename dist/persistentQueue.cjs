@@ -73,8 +73,6 @@ var MAX_LINE_BYTES = 68157440;
 * bytes of the end of the newest journal is a torn write; earlier damage is corruption.
 */
 var MAX_BATCH_BYTES = 1048576;
-// src/internal/codec.ts
-var LF$1 = 10;
 var SPACE = 32;
 var CRC_DIGITS = 8;
 /** Where the JSON starts: after the CRC and its space */
@@ -94,18 +92,25 @@ function encodeRecord(value) {
 	if (typeof json !== "string") throw new TypeError(`Cannot encode ${typeof value} as JSON`);
 	return encodeJson(json);
 }
+/** The length of the record line of JSON this many bytes long: its checksum and space, the JSON and the newline */
+var lineLength = (jsonBytes) => BODY + jsonBytes + 1;
+/** Whether a record of this JSON fits in a line, with its checksum and newline */
+function fitsInLine(json) {
+	return lineLength(Buffer.byteLength(json, "utf8")) <= MAX_LINE_BYTES;
+}
 /**
 * The record line of a value's JSON, as JSON.stringify wrote it (the caller vouches for that).
 * Throws a TypeError for a line longer than MAX_LINE_BYTES.
 */
 function encodeJson(json) {
 	const length = Buffer.byteLength(json, "utf8");
-	if (BODY + length + 1 > 68157440) throw new TypeError(`Cannot encode the record: its line would be longer than ${MAX_LINE_BYTES} bytes`);
-	const line = Buffer.allocUnsafe(BODY + length + 1);
+	const size = lineLength(length);
+	if (size > 68157440) throw new TypeError(`Cannot encode the record: its line would be longer than ${MAX_LINE_BYTES} bytes`);
+	const line = Buffer.allocUnsafe(size);
 	line.write(json, BODY, "utf8");
 	line.write(crc32(line.subarray(BODY, BODY + length)).toString(16).padStart(CRC_DIGITS, "0"), 0, "latin1");
 	line[CRC_DIGITS] = SPACE;
-	line[BODY + length] = LF$1;
+	line[BODY + length] = 10;
 	return line;
 }
 /**
@@ -188,6 +193,10 @@ function errorCode(error) {
 	const code = error?.code;
 	return typeof code === "string" ? code : void 0;
 }
+/** Ignores ENOENT, as from removing a file already gone; rethrows anything else */
+function ignoreMissing(error) {
+	if (errorCode(error) !== "ENOENT") throw error;
+}
 /** Closes a handle after a failure, when its own errors no longer matter. */
 async function closeQuietly(handle) {
 	try {
@@ -201,9 +210,6 @@ function notRegularFile(file) {
 		path: file
 	});
 }
-/** Mode of the files and directories the queue creates: their owner's only */
-var FILE_MODE = 384;
-var DIRECTORY_MODE = 448;
 /**
 * Flags to open a file to read without following a link, nor waiting for a FIFO's writer. Windows
 * has neither flag (constants leaves them undefined).
@@ -217,7 +223,7 @@ function createNodeFileSystem(platform = process.platform) {
 			return platform === "win32" ? void 0 : process.geteuid?.();
 		},
 		async open(file, flags) {
-			return wrapHandle(await node_fs_promises.default.open(file, flags, FILE_MODE));
+			return wrapHandle(await node_fs_promises.default.open(file, flags, 384));
 		},
 		async openRead(file) {
 			const linked = await node_fs_promises.default.lstat(file);
@@ -240,7 +246,8 @@ function createNodeFileSystem(platform = process.platform) {
 			return {
 				isDirectory: stats.isDirectory(),
 				mode: stats.mode,
-				uid: stats.uid
+				uid: stats.uid,
+				gid: stats.gid
 			};
 		},
 		async lstat(file) {
@@ -249,7 +256,8 @@ function createNodeFileSystem(platform = process.platform) {
 				isDirectory: stats.isDirectory(),
 				isSymbolicLink: stats.isSymbolicLink(),
 				mode: stats.mode,
-				uid: stats.uid
+				uid: stats.uid,
+				gid: stats.gid
 			};
 		},
 		async realpath(file) {
@@ -263,7 +271,7 @@ function createNodeFileSystem(platform = process.platform) {
 		async mkdir(dir) {
 			const first = await node_fs_promises.default.mkdir(dir, {
 				recursive: true,
-				mode: DIRECTORY_MODE
+				mode: 448
 			});
 			return first === void 0 ? void 0 : node_path.default.resolve(plainPath(first));
 		},
@@ -271,7 +279,7 @@ function createNodeFileSystem(platform = process.platform) {
 		unlink: (file) => node_fs_promises.default.unlink(file),
 		async syncDir(dir) {
 			if (platform === "win32") return;
-			const handle = await node_fs_promises.default.open(dir, "r");
+			const handle = await node_fs_promises.default.open(dir, node_fs.constants.O_RDONLY | node_fs.constants.O_DIRECTORY | node_fs.constants.O_NONBLOCK);
 			try {
 				await handle.sync();
 			} finally {
@@ -304,7 +312,7 @@ function wrapHandle(handle) {
 /** The FileSystem backed by node:fs. */
 var nodeFileSystem = createNodeFileSystem();
 // src/internal/layout.ts
-/** The newest checkpoint: one record line holding { format, generation, snapshot } */
+/** The newest checkpoint: in format 2, a header record line, then one record line per entry */
 var CHECKPOINT = "checkpoint";
 /** Where a checkpoint is written before it is renamed over CHECKPOINT; a leftover one is ignored */
 var CHECKPOINT_TEMP = "checkpoint.tmp";
@@ -317,6 +325,8 @@ var LOCK_NAME = /^lock\.[0-9a-f]{32}$/;
 var isLockName = (name) => LOCK_NAME.test(name);
 /** The journal of changes made after checkpoint `generation` */
 var journalName = (generation) => `journal.${generation}.log`;
+/** Where the journal of changes made after checkpoint `generation` is, in the queue's directory */
+var journalPath = (dir, generation) => node_path.default.join(dir, journalName(generation));
 var JOURNAL = /^journal\.(0|[1-9]\d*)\.log$/;
 /** The generations of the journals among a directory's names, oldest first. Other names are ignored. */
 function journalGenerations(names) {
@@ -336,7 +346,8 @@ async function listJournals(fs, dir) {
 }
 /**
 * Names a new queue's directory may hold, besides locks: a crash in the first open can leave the
-* first two, file browsers the next three, and mkfs puts lost+found at a volume's root
+* first two, file browsers the next three, mkfs puts lost+found at a volume's root, and the last
+* three keep an empty directory in a git repository. The queue never writes or deletes any of them.
 */
 var NEW_QUEUE_NAMES = /* @__PURE__ */ new Set([
 	LOCK,
@@ -344,7 +355,10 @@ var NEW_QUEUE_NAMES = /* @__PURE__ */ new Set([
 	".DS_Store",
 	"Thumbs.db",
 	"desktop.ini",
-	"lost+found"
+	"lost+found",
+	".gitkeep",
+	".keep",
+	".gitignore"
 ]);
 /**
 * Refuses, with code ENOTQUEUE, a directory that holds no queue (no checkpoint and no journals)
@@ -362,15 +376,34 @@ function directoryError(code, dir, message) {
 		path: dir
 	});
 }
+var S_ISVTX = 512;
+/** How every EINSECURE message ends: the way out for a setup that needs it */
+var TRUST_HINT = "or the trust option for a container or volume that needs it";
+/** The write permission, the group's and every user's, that `trust` doesn't accept in a directory of group `gid` */
+function untrustedWrite(gid, { groups = [], everyone = false }) {
+	return everyone ? 0 : groups.includes(gid) ? 2 : 18;
+}
 /**
-* Refuses, with code EINSECURE, a path through a link another user owns, in a directory other users
-* can write: they could point it at another of this user's directories. Linux follows no such link
-* in a sticky directory (/tmp), but macOS does. Links this user or root owns are fine: macOS's /tmp
-* is root's link to /private/tmp. Windows is skipped, as by checkDirectory. Only the part of the
-* path that exists is checked: what follows can't be a link yet.
+* Refuses, with code EINSECURE, a path another user could change between its check and its use, to
+* point the queue at another of this user's directories. Each entry along it is refused:
+* - in a directory another user owns, who can rename any entry in it and put a link in its place;
+* - in a directory every user can write without the sticky bit, where any user can replace any entry;
+* - in a sticky one every user can write (/tmp), if another user owns it, so could replace it;
+* - a link another user owns, in a directory other users can write.
+* Root's entries and directories are fine (macOS's /tmp is root's link to /private/tmp), and so are
+* directories the user's own group can write (umask 002 makes home directories 0775). Linux follows
+* no other user's link in a sticky directory, but macOS does. Windows is skipped, as by
+* checkDirectory. The path is walked as written, so the path a link leads to is checked apart.
+* `trust` makes the user's exceptions: its owners count as root, write permission its groups have
+* counts as none, and with `everyone`, so does every user's.
+* @param mustExist - False before the directory is made: the walk stops at the first missing entry,
+* as what follows can't be anyone's yet. True after: a missing entry was removed meanwhile.
 */
-async function checkLinks(fs, dir) {
-	if (fs.uid === void 0) return;
+async function checkLinks(fs, dir, { mustExist = false, trust = {} } = {}) {
+	const me = fs.uid;
+	if (me === void 0) return;
+	const { owners = [] } = trust;
+	const mine = (uid) => uid === me || uid === 0 || owners.includes(uid);
 	const entries = [];
 	for (let entry = node_path.default.resolve(dir); node_path.default.dirname(entry) !== entry; entry = node_path.default.dirname(entry)) entries.unshift(entry);
 	for (const entry of entries) {
@@ -378,25 +411,35 @@ async function checkLinks(fs, dir) {
 		try {
 			stat = await fs.lstat(entry);
 		} catch (error) {
-			if (errorCode(error) === "ENOENT") return;
+			if (!mustExist && errorCode(error) === "ENOENT") return;
 			throw error;
 		}
-		const { isSymbolicLink, uid } = stat;
-		if (!isSymbolicLink || uid === fs.uid || uid === 0) continue;
-		const { mode } = await fs.stat(node_path.default.dirname(entry));
-		if ((mode & 18) !== 0) throw directoryError("EINSECURE", entry, `PersistentQueue: ${entry} is a link user ${uid} owns, in a directory other users can write, so it can be pointed elsewhere; give the directory it leads to instead`);
+		const parent = await fs.stat(node_path.default.dirname(entry));
+		const writable = parent.mode & untrustedWrite(parent.gid, trust);
+		const everyone = (writable & 2) !== 0;
+		const group = (writable & 16) !== 0;
+		const refuse = (why) => directoryError("EINSECURE", entry, `PersistentQueue: ${entry} ${why}, so it could be replaced, or pointed elsewhere; use a directory of your own, ${TRUST_HINT}`);
+		if (!mine(parent.uid)) throw refuse(`is in a directory user ${parent.uid} owns`);
+		if (everyone && (parent.mode & S_ISVTX) === 0) throw refuse("is in a directory every user can write, with no sticky bit");
+		if (mine(stat.uid)) continue;
+		if (everyone) throw refuse(`is user ${stat.uid}'s, in a directory every user can write`);
+		if (stat.isSymbolicLink && group) throw refuse(`is a link user ${stat.uid} owns, in a directory other users can write`);
 	}
 }
 /**
-* Refuses, with code EINSECURE, a directory another user owns, or one others can write: they
-* could plant links and special files in it, or replace the queue's files. Windows is skipped:
+* Refuses, with code EINSECURE, a directory another user (not root, nor one of the trusted
+* owners) owns, or one others can write, unless trusted to: they could plant links and special
+* files in it, or replace the queue's files. Windows is skipped:
 * its files have ACLs, which a new directory inherits, rather than an owner and mode bits.
 */
-async function checkDirectory(fs, dir) {
+async function checkDirectory(fs, dir, trust = {}) {
 	if (fs.uid === void 0) return;
-	const { uid, mode } = await fs.stat(dir);
-	if (uid !== fs.uid) throw directoryError("EINSECURE", dir, `PersistentQueue: ${dir} is owned by user ${uid}, not by this process's user ${fs.uid}, who must own the queue directory`);
-	if ((mode & 18) !== 0) throw directoryError("EINSECURE", dir, `PersistentQueue: other users can write to ${dir} (its mode is ${(mode & 4095).toString(8)}); run chmod go-w ${dir}, or use a directory only its owner can write`);
+	const { owners = [] } = trust;
+	const { uid, gid, mode } = await fs.stat(dir);
+	const untrusted = untrustedWrite(gid, trust);
+	const rootsTrusted = uid === 0 && (mode & 18 & ~untrusted) !== 0;
+	if (uid !== fs.uid && !rootsTrusted && !owners.includes(uid)) throw directoryError("EINSECURE", dir, `PersistentQueue: ${dir} is owned by user ${uid}, not by this process's user ${fs.uid}, who must own the queue directory, unless the trust option allows it`);
+	if ((mode & untrusted) !== 0) throw directoryError("EINSECURE", dir, `PersistentQueue: other users can write to ${dir} (its mode is ${(mode & 4095).toString(8)}); run chmod go-w ${dir}, use a directory only its owner can write, ${TRUST_HINT}`);
 }
 /**
 * Creates a directory and any missing parents. A new directory's entry is in its parent, so the
@@ -428,7 +471,6 @@ async function syncParent(fs, dir) {
 	}
 }
 // src/internal/lineReader.ts
-var LF = 10;
 /** Bytes read at a time */
 var CHUNK$1 = 1048576;
 /** Opens a file to read; anything but a regular file is a CorruptionError naming it */
@@ -472,7 +514,7 @@ var LineReader = class LineReader {
 				kind: "partial",
 				offset
 			};
-			const newline = this.buffer.indexOf(LF, this.start);
+			const newline = this.buffer.indexOf(10, this.start);
 			const stop = newline < 0 ? this.buffer.length : newline;
 			const part = this.buffer.subarray(this.start, stop);
 			length += part.length;
@@ -566,6 +608,17 @@ async function endsWithin(reader, offset, tail) {
 	for (let line = await reader.next(0); line; line = await reader.next(0)) if (reader.offset - offset > tail) return false;
 	return true;
 }
+// src/internal/promises.ts
+/**
+* Marks a promise as handled, so a caller that doesn't await it (an event listener, say) can't
+* cause an unhandled rejection; a caller that does still sees the rejection.
+*/
+function handled(promise) {
+	promise.catch(() => void 0);
+	return promise;
+}
+/** Resolves after `ms` milliseconds */
+var wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 // src/internal/records.ts
 /** About how many bytes of ids one take record holds */
 var TAKE_BYTES = 1048576;
@@ -598,20 +651,36 @@ function messageOf(error) {
 * written back as no id at all.
 */
 var isItemID = (id) => typeof id === "string" && id.length > 0 || typeof id === "number" && Number.isFinite(id);
-var isObject$2 = (value) => typeof value === "object" && value !== null && !Array.isArray(value);
+/** An object or an array: what JSON nests */
+var isNested = (value) => typeof value === "object" && value !== null;
+/** An object, not an array: a JSON object */
+var isObject = (value) => isNested(value) && !Array.isArray(value);
+/** A safe integer of 0 or more: a count, a generation, an id of a user or group */
+var isCount = (value) => Number.isSafeInteger(value) && value >= 0;
+/** A finite number: a time, in ms since the epoch */
+var isTime = (value) => Number.isFinite(value);
 /** A plain object with a valid id */
-var isItem = (value) => isObject$2(value) && isItemID(value.id);
+var isItem = (value) => isObject(value) && isItemID(value.id);
 /**
-* Whether a value nests at most `max` levels deep, an object or array being one level. Iterative, so
-* a value nested too deeply for the stack is measured too.
+* Whether a value JSON.parse returned nests at most `max` levels deep, an object or array being one
+* level. Iterative, so a value nested too deeply for the stack is measured too. Only the objects
+* and arrays still to see are kept, and an array's values aren't copied: a wide item of plain values
+* needs no more memory than it has.
 */
 function nestsWithin(value, max) {
+	if (!isNested(value)) return true;
 	const pending = [[value, 1]];
 	for (let next = pending.pop(); next; next = pending.pop()) {
 		const [current, depth] = next;
-		if (typeof current !== "object" || current === null) continue;
 		if (depth > max) return false;
-		for (const child of Object.values(current)) pending.push([child, depth + 1]);
+		if (Array.isArray(current)) for (let index = 0; index < current.length; index++) {
+			const child = current[index];
+			if (isNested(child)) pending.push([child, depth + 1]);
+		}
+		else for (const key of Object.keys(current)) {
+			const child = current[key];
+			if (isNested(child)) pending.push([child, depth + 1]);
+		}
 	}
 	return true;
 }
@@ -623,8 +692,8 @@ var check = (ok, op, field) => {
 };
 var checkId = (record, op) => check(isItemID(record.id), op, "id");
 var checkItem = (record, op) => check(isStoredItem(record.item), op, "item");
-var checkTime = (record, op, field) => check(typeof record[field] === "number" && Number.isFinite(record[field]), op, field);
-var checkAttempt = (record, op) => check(Number.isSafeInteger(record.attempt) && record.attempt >= 1, op, "attempt");
+var checkTime = (record, op, field) => check(isTime(record[field]), op, field);
+var checkAttempt = (record, op) => check(isCount(record.attempt) && record.attempt >= 1, op, "attempt");
 /** The checks for each op's fields */
 var CHECKS = {
 	put: (record, op) => {
@@ -644,10 +713,7 @@ var CHECKS = {
 		checkId(record, op);
 		checkAttempt(record, op);
 	},
-	dead: (record, op) => {
-		checkItem(record, op);
-		check(typeof record.error === "string", op, "error");
-	},
+	dead: checkItem,
 	release: checkId,
 	clear: () => void 0,
 	clearDead: () => void 0
@@ -657,12 +723,14 @@ var CHECKS = {
 * @throws {TypeError} For an unknown op or a malformed field
 */
 function parseRecord(value) {
-	if (!isObject$2(value)) throw new TypeError("the record is not an object");
+	if (!isObject(value)) throw new TypeError("the record is not an object");
 	const { op } = value;
 	if (typeof op !== "string" || !Object.hasOwn(CHECKS, op)) throw new TypeError(`unknown op ${describeValue(op)}`);
 	CHECKS[op](value, op);
 	return value;
 }
+/** A 'processing' event's items as a list: ProcessQueue passes one item for a take, a list for a batch */
+var asList = (taken) => Array.isArray(taken) ? taken : [taken];
 /**
 * Turns a queue's events into records, written as each event fires. Register it before any other
 * listener, so a listener's re-entrant change is recorded after the event that led to it.
@@ -684,7 +752,7 @@ function recordEvents(queue, write, now = () => Date.now()) {
 	queue.on("processing", (taken) => {
 		let ids = [];
 		let bytes = 0;
-		for (const { id } of Array.isArray(taken) ? taken : [taken]) {
+		for (const { id } of asList(taken)) {
 			const size = Buffer.byteLength(JSON.stringify(id)) + 1;
 			if (ids.length > 0 && bytes + size > TAKE_BYTES) {
 				write({
@@ -777,7 +845,6 @@ var RENAME_DELAYS = [
 	500,
 	500
 ];
-var wait$1 = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 /**
 * Encodes a checkpoint in the current format, synchronously, so it holds the snapshot as it is
 * now, whatever happens to the queue before it is written.
@@ -817,12 +884,12 @@ function encodeCheckpoint({ generation, snapshot }) {
 * A leftover temp file is removed first, and the new one created exclusively, so a link planted
 * in its place is never written through.
 */
-async function writeCheckpoint(fs, dir, checkpoint, { sleep = wait$1, abort } = {}) {
+async function writeCheckpoint(fs, dir, checkpoint, { sleep = wait, abort } = {}) {
 	const temp = node_path.default.join(dir, CHECKPOINT_TEMP);
 	const target = node_path.default.join(dir, CHECKPOINT);
 	const { chunks } = "chunks" in checkpoint ? checkpoint : encodeCheckpoint(checkpoint);
 	try {
-		await fs.unlink(temp).catch(ignoreMissing$1);
+		await fs.unlink(temp).catch(ignoreMissing);
 		const handle = await fs.open(temp, "wx");
 		try {
 			for (const chunk of chunks) await handle.write(chunk);
@@ -840,9 +907,6 @@ async function writeCheckpoint(fs, dir, checkpoint, { sleep = wait$1, abort } = 
 		throw error;
 	}
 	await syncRename(fs, dir, target);
-}
-function ignoreMissing$1(error) {
-	if (errorCode(error) !== "ENOENT") throw error;
 }
 /**
 * Makes a rename durable. Elsewhere that is a sync of the directory. Windows can't open a
@@ -882,14 +946,34 @@ async function readCheckpoint(fs, dir) {
 		throw error;
 	}
 	try {
-		return await readFrom(reader, file);
+		return await readFrom(reader, file, await startsAsFormat1(fs, file) ? FORMAT_1_HEADER_BYTES : MAX_LINE_BYTES);
 	} finally {
 		await closeQuietly(reader);
 	}
 }
-var isObject$1 = (value) => typeof value === "object" && value !== null && !Array.isArray(value);
-var isCount = (value) => typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
-async function readFrom(reader, file) {
+/**
+* The most a format 1 header can be: it holds the whole snapshot, as long as the queue's JSON, up to
+* the most a string can decode from, a UTF-16 unit taking at most 3 bytes
+*/
+var FORMAT_1_HEADER_BYTES = 3 * node_buffer.constants.MAX_STRING_LENGTH + 10;
+/** How 0.1.0 began its checkpoint's one line: the CRC, then JSON.stringify of { format: 1, ... } */
+var FORMAT_1_START = /^[0-9a-f]{8} \{"format":1,/;
+/**
+* Whether the checkpoint begins as 0.1.0 wrote it. Only then is its header read up to
+* FORMAT_1_HEADER_BYTES: any other header is short, and damage with no newline (a zero-filled file,
+* say) would otherwise be kept up to that size, about 1.5 GiB, before it was refused.
+*/
+async function startsAsFormat1(fs, file) {
+	const handle = await fs.openRead(file);
+	try {
+		const start = Buffer.alloc(21);
+		const length = await handle.read(start, 0);
+		return FORMAT_1_START.test(start.subarray(0, length).toString("latin1"));
+	} finally {
+		await closeQuietly(handle);
+	}
+}
+async function readFrom(reader, file, headerBytes) {
 	const corrupt = (reason, offset) => new CorruptionError(file, reason, offset === void 0 ? {} : { offset });
 	const next = async (limit) => {
 		const line = await reader.next(limit);
@@ -899,8 +983,8 @@ async function readFrom(reader, file) {
 		if (!decoded.ok) throw corrupt(decoded.reason, line.offset);
 		return decoded.value;
 	};
-	const header = await next(3 * node_buffer.constants.MAX_STRING_LENGTH + 10);
-	if (!isObject$1(header)) throw corrupt("the record is not an object");
+	const header = await next(headerBytes);
+	if (!isObject(header)) throw corrupt("the record is not an object");
 	const { format, generation } = header;
 	if (typeof format === "number" && Number.isSafeInteger(format) && format > 2) throw new Error(`${file} was written in format ${format}, by a newer version of @mdaemon/persistent-queue; this version reads format 2 and earlier`);
 	if (format !== 1 && format !== 2) throw corrupt(`unknown format ${describeValue(format)}`);
@@ -908,15 +992,15 @@ async function readFrom(reader, file) {
 	let snapshot;
 	if (format === 1) {
 		snapshot = header.snapshot;
-		if (!isObject$1(snapshot)) throw corrupt("the snapshot is not an object");
+		if (!isObject(snapshot)) throw corrupt("the snapshot is not an object");
 		for (const name of LISTS) {
 			const list = snapshot[name];
-			const tooLarge = (entry) => nestsWithin(entry, 512) && Buffer.byteLength(JSON.stringify(entry) ?? "") > 67108864;
-			if (Array.isArray(list) && list.some(tooLarge)) throw corrupt(`its ${name} holds an entry over ${MAX_ITEM_BYTES} bytes`);
+			const tooLarge = (entry) => nestsWithin(entry, 512) && !fitsInLine(putJson(JSON.stringify(entry), Number.MAX_SAFE_INTEGER));
+			if (Array.isArray(list) && list.some(tooLarge)) throw corrupt(`its ${name} holds an entry too long for a record line, over ${MAX_LINE_BYTES} bytes`);
 		}
 	} else {
 		const { counts } = header;
-		if (!isObject$1(counts) || !LISTS.every((name) => isCount(counts[name]))) throw corrupt(`invalid counts ${describeValue(counts)}`);
+		if (!isObject(counts) || !LISTS.every((name) => isCount(counts[name]))) throw corrupt(`invalid counts ${describeValue(counts)}`);
 		const lists = {};
 		for (const name of LISTS) {
 			const entries = [];
@@ -931,6 +1015,220 @@ async function readFrom(reader, file) {
 		snapshot
 	};
 }
+// src/internal/compactor.ts
+/** After an automatic compaction fails, the next waits this long, doubling to the maximum */
+var BACKOFF_MIN = 1e3;
+var BACKOFF_MAX = 6e4;
+/** 16 MiB, or 100,000 records */
+var DEFAULT_THRESHOLDS = {
+	bytes: 16777216,
+	records: 1e5
+};
+var byteSize = ({ chunks }) => chunks.reduce((total, chunk) => total + chunk.length, 0);
+var Compactor = class {
+	fs;
+	directory;
+	journal;
+	generation;
+	thresholds;
+	host;
+	/** The compaction running now; callers share it */
+	compacting;
+	scheduled = false;
+	/** The checkpoint before the newest journal, which the compaction that started it failed to write */
+	unwritten;
+	backoff = 0;
+	/** Tries an automatic compaction again, after one failed; none starts meanwhile */
+	retry;
+	/**
+	* @param journal - The journal the queue writes; the compactor rotates it
+	* @param generation - The current checkpoint's, and the journal's
+	*/
+	constructor(fs, directory, journal, generation, thresholds, host) {
+		this.fs = fs;
+		this.directory = directory;
+		this.journal = journal;
+		this.generation = generation;
+		this.thresholds = thresholds;
+		this.host = host;
+	}
+	/**
+	* Compacts now. Calls during a compaction share it. A failed checkpoint write rejects but isn't
+	* fatal; a failed rotation is the journal failing, which fails the host.
+	*/
+	compact() {
+		this.compacting ??= handled(this.compactNow().finally(() => {
+			this.compacting = void 0;
+		}));
+		return this.compacting;
+	}
+	/** Starts a compaction soon, outside the caller's event, if the journal has grown enough */
+	schedule() {
+		if (this.scheduled || this.compacting || this.retry || !this.host.isOpen() || this.host.failure()) return;
+		if (this.journal.bytes < this.thresholds.bytes && this.journal.records < this.thresholds.records) return;
+		this.scheduled = true;
+		setImmediate(() => {
+			this.scheduled = false;
+			this.autoCompact();
+		});
+	}
+	/** Tries a failed compaction no more */
+	stopRetrying() {
+		clearTimeout(this.retry);
+		this.retry = void 0;
+	}
+	/** Waits for the compaction running, if any, whatever its outcome */
+	async idle() {
+		await this.compacting?.catch(() => void 0);
+	}
+	/** Forgets the checkpoint a compaction failed to write: close() writes one of its own */
+	dropUnwritten() {
+		this.unwritten = void 0;
+	}
+	/** Writes the checkpoint of the queue as it is, once the journal is closed, then deletes the old files */
+	async writeFinal() {
+		const generation = this.generation + 1;
+		await writeCheckpoint(this.fs, this.directory, {
+			generation,
+			snapshot: this.host.snapshot()
+		});
+		this.generation = generation;
+		await this.deleteOldFiles();
+	}
+	/** Deletes the journals before the current generation, and a leftover checkpoint temp file */
+	async deleteOldFiles() {
+		const old = (await listJournals(this.fs, this.directory).catch(() => [])).filter((generation) => generation < this.generation);
+		for (const file of [...old.map(journalName), CHECKPOINT_TEMP]) await this.fs.unlink(node_path.default.join(this.directory, file)).catch(() => void 0);
+	}
+	async compactNow() {
+		let fresh;
+		if (this.unwritten) {
+			if (this.journal.records > 0) {
+				fresh = encodeCheckpoint({
+					generation: this.generation + 1,
+					snapshot: this.host.snapshot()
+				});
+				if (byteSize(fresh) >= byteSize(this.unwritten)) fresh = void 0;
+			}
+			if (!fresh) {
+				await this.writeUnwritten(this.unwritten);
+				if (this.journal.records === 0) return;
+			}
+		}
+		const generation = this.generation + 1;
+		const checkpoint = fresh ?? encodeCheckpoint({
+			generation,
+			snapshot: this.host.snapshot()
+		});
+		const rotated = this.journal.rotate(journalPath(this.directory, generation));
+		this.generation = generation;
+		try {
+			await rotated;
+		} catch (error) {
+			this.host.fail(error);
+			throw error;
+		}
+		this.unwritten = checkpoint;
+		await this.writeUnwritten(checkpoint);
+	}
+	/** Writes the checkpoint for the current journal, then deletes the old files */
+	async writeUnwritten(checkpoint) {
+		await writeCheckpoint(this.fs, this.directory, checkpoint, { abort: () => this.host.failure() });
+		const failure = this.host.failure();
+		if (failure) throw failure.error;
+		this.unwritten = void 0;
+		await this.deleteOldFiles();
+		this.backoff = 0;
+		this.stopRetrying();
+	}
+	/**
+	* Compacts, unless the queue stopped. One that fails is tried again on a timer, after a second,
+	* then after waits that double, up to a minute; the old journals hold everything meanwhile.
+	*/
+	autoCompact() {
+		if (!this.host.isOpen() || this.host.failure()) return;
+		this.compact().catch((error) => {
+			if (this.host.failure()) return;
+			if (this.host.isOpen()) {
+				this.backoff = Math.min(BACKOFF_MAX, Math.max(BACKOFF_MIN, this.backoff * 2));
+				this.retry = setTimeout(() => {
+					this.retry = void 0;
+					this.autoCompact();
+				}, this.backoff);
+				this.retry.unref?.();
+			}
+			this.host.onError(error);
+		});
+	}
+};
+// src/internal/events.ts
+var EventRegistry = class {
+	onListenerError;
+	/**
+	* Each event's on() and once() handlers. Each registration has a token, so a handler removed and
+	* added again during an emit counts as a new one, as in ProcessQueue.
+	*/
+	events = /* @__PURE__ */ new Map();
+	/** @param onListenerError - Called when a handler throws, with the event's name; console.error by default */
+	constructor(onListenerError) {
+		this.onListenerError = onListenerError;
+	}
+	/**
+	* Registers a handler for an event. Registering it again changes nothing; on() and once()
+	* registrations are separate, as in ProcessQueue.
+	* @returns True for the event's first registration
+	*/
+	add(mode, event, handler) {
+		let registered = this.events.get(event);
+		const first = registered === void 0;
+		if (!registered) {
+			registered = {
+				on: /* @__PURE__ */ new Map(),
+				once: /* @__PURE__ */ new Map()
+			};
+			this.events.set(event, registered);
+		}
+		if (!registered[mode].has(handler)) registered[mode].set(handler, Symbol(event));
+		return first;
+	}
+	/** Removes a handler registered with on() or once(), or both */
+	remove(event, handler) {
+		const registered = this.events.get(event);
+		registered?.on.delete(handler);
+		registered?.once.delete(handler);
+	}
+	/** Whether the event was ever registered, though its handlers may since have been removed */
+	has(event) {
+		return this.events.has(event);
+	}
+	/**
+	* Calls an event's handlers as ProcessQueue's own event bus does: the on() handlers, then the
+	* once() ones; a handler added during the emit is first called on the next one, and one removed
+	* during it isn't called. Each handler's error goes to onListenerError, and the others still run.
+	*/
+	emit(event, args) {
+		const registered = this.events.get(event);
+		if (!registered) return;
+		const always = [...registered.on];
+		const once = [...registered.once];
+		for (const [handler, token] of always) if (registered.on.get(handler) === token) this.call(event, handler, args);
+		for (const [handler, token] of once) {
+			if (registered.once.get(handler) !== token) continue;
+			registered.once.delete(handler);
+			this.call(event, handler, args);
+		}
+	}
+	call(event, handler, args) {
+		try {
+			handler(...args);
+		} catch (listenerError) {
+			const report = this.onListenerError ?? ((thrown) => console.error(`PersistentQueue: "${event}" listener threw`, thrown));
+			try {
+				report(listenerError, event);
+			} catch {}
+		}
+	}
+};
 // src/internal/journal.ts
 /**
 * Reads a journal's records, a chunk at a time. A torn write at the end is left out, and
@@ -947,18 +1245,10 @@ async function readJournal(fs, file) {
 		await closeQuietly(reader);
 	}
 }
-/**
-* Marks a promise as handled, so a caller that doesn't await it (an event listener, say) can't
-* cause an unhandled rejection; a caller that does still sees the rejection.
-*/
-function handled$1(promise) {
-	promise.catch(() => void 0);
-	return promise;
-}
 function deferred() {
 	let settle;
 	return {
-		promise: handled$1(new Promise((resolve, reject) => {
+		promise: handled(new Promise((resolve, reject) => {
 			settle = {
 				resolve,
 				reject
@@ -1060,7 +1350,7 @@ var JournalWriter = class JournalWriter {
 	* the writer. Batches settle in order, so the last batch's promise stands for all of them.
 	*/
 	sync() {
-		return this.failed ? handled$1(Promise.reject(this.error)) : this.last;
+		return this.failed ? this.rejection() : this.last;
 	}
 	/**
 	* Sends every later append to a new journal file. Resolves once the file exists (durably, except
@@ -1086,7 +1376,7 @@ var JournalWriter = class JournalWriter {
 	}
 	/** Writes what is pending, then closes the file. Rejects with the failure that stopped the writer, if one did. */
 	close() {
-		this.closing ??= handled$1(this.shutdown());
+		this.closing ??= handled(this.shutdown());
 		return this.closing;
 	}
 	async shutdown() {
@@ -1100,9 +1390,13 @@ var JournalWriter = class JournalWriter {
 			throw error;
 		}
 	}
+	/** A promise, already handled, rejected with `error`: by default, the failure that stopped the writer */
+	rejection(error = this.error) {
+		return handled(Promise.reject(error));
+	}
 	refusal() {
-		if (this.failed) return handled$1(Promise.reject(this.error));
-		if (this.closing) return handled$1(Promise.reject(/* @__PURE__ */ new Error("The journal is closed")));
+		if (this.failed) return this.rejection();
+		if (this.closing) return this.rejection(/* @__PURE__ */ new Error("The journal is closed"));
 	}
 	schedule() {
 		if (this.running) return;
@@ -1187,11 +1481,20 @@ var QueueLimits = class {
 	/** A retry was seen back in the queue or in process, with no record: it may have no arrival */
 	refired = false;
 	/**
-	* The ids of the items admit() is evicting for, which aren't queued yet. They count as queued, so
-	* an add by a 'removed' listener finds the queue full, as it would in ProcessQueue, which emits
-	* 'removed' once the new item is in; and one of the same id finds room, as an update would.
+	* The items admit() is evicting for, which aren't queued yet, the earliest first. They count as
+	* queued, so an add by a 'removed' listener finds the queue full, as it would in ProcessQueue,
+	* which emits 'removed' once the new item is in; one of the same id finds room, as an update
+	* would; and with nothing else queued, one evicts the earliest, as ProcessQueue's would.
 	*/
 	incoming = [];
+	/** The items being admitted that were evicted so, not to be queued */
+	evictedIncoming = /* @__PURE__ */ new WeakSet();
+	/**
+	* Counts the records that move items in the queue's order, as ProcessQueue counts its changes:
+	* place() tells from it that the comparator made one. Updating an item in place, a retry or a
+	* dead letter leaving process, an ack or clearing the dead letters doesn't count.
+	*/
+	changes = 0;
 	constructor(queue, options) {
 		this.queue = queue;
 		this.options = options;
@@ -1201,7 +1504,18 @@ var QueueLimits = class {
 	* is in, so the queue is neither empty nor idle meanwhile, whatever it emits.
 	*/
 	get evicting() {
-		return this.incoming.length > 0;
+		return this.admitting() > 0;
+	}
+	/**
+	* Whether an item admit() let in was evicted meanwhile, by an add while it evicted for it: then
+	* it isn't to be queued. Asked once, for the item admit() was given.
+	*/
+	wasEvicted(item) {
+		return this.evictedIncoming.delete(item);
+	}
+	/** The items being admitted, and not evicted */
+	admitting() {
+		return this.incoming.reduce((count, { evicted }) => count + (evicted ? 0 : 1), 0);
 	}
 	/**
 	* Sets the state a recovered snapshot implies, as ProcessQueue.deserialize's restore does with a
@@ -1220,29 +1534,37 @@ var QueueLimits = class {
 			case "put": {
 				const { id } = record.item;
 				this.awaiting.delete(id);
-				if (!(this.options.emplace && this.arrivals.has(id))) this.arrive(id);
+				if (!(this.options.emplace && this.arrivals.has(id))) {
+					this.arrive(id);
+					this.changes++;
+				}
 				break;
 			}
 			case "requeue":
 				this.arrive(record.id);
+				this.changes++;
 				break;
 			case "retry":
 				this.awaiting.add(record.id);
 				break;
 			case "take":
 				record.ids.forEach((id) => this.leave(id));
+				this.changes++;
 				break;
 			case "delete":
-				if (!(this.queue.has(record.id) || this.queue.isProcessing(record.id))) this.leave(record.id);
+				if (!this.awaiting.has(record.id)) this.changes++;
+				if (!this.present(record.id)) this.leave(record.id);
 				break;
 			case "dead":
 				this.leave(record.item.id);
 				break;
 			case "clear": {
-				const pending = [...this.arrivals, ...this.gone].filter((id) => !this.queue.has(id) && !this.queue.isProcessing(id));
+				this.changes++;
+				const pending = [...this.arrivals, ...this.gone].filter((id) => !this.present(id));
 				this.awaiting.clear();
 				this.arrivals.clear();
 				this.gone.clear();
+				this.incoming.length = 0;
 				pending.forEach((id) => this.gone.add(id));
 				break;
 			}
@@ -1251,25 +1573,35 @@ var QueueLimits = class {
 	/**
 	* Decides whether an item may go to queueItem. For a new item when the queue is full: throws
 	* for 'reject', returns false for 'drop-newest', and for 'drop-oldest' removes the oldest queued
-	* item first (or returns false if only retries fill the queue). An id in process or awaiting a
+	* item first: with nothing else queued, the earliest item being admitted, which wasEvicted() then
+	* reports (or returns false if only retries fill the queue). An id in process or awaiting a
 	* retry, and an update, are left to queueItem, which never overflows on them.
 	* @throws Whatever the comparator throws, before anything is evicted
 	*/
 	admit(item) {
-		if (this.queue.length() + this.awaiting.size + this.incoming.length < this.options.maxSize) return true;
+		if (this.queue.length() + this.awaiting.size + this.admitting() < this.options.maxSize) return true;
 		const { id } = item;
-		if (this.incoming.includes(id) || this.queue.isProcessing(id) || this.isAwaiting(id) || this.queue.has(id)) return true;
+		if (this.incoming.some((other) => !other.evicted && other.id === id) || this.queue.isProcessing(id) || this.isAwaiting(id) || this.queue.has(id)) return true;
 		if (this.count() < this.options.maxSize) return true;
 		switch (this.options.overflowStrategy) {
 			case "reject": throw new Error("Queue size limit reached");
 			case "drop-newest": return false;
 			case "drop-oldest": {
 				const oldest = this.oldest();
-				if (oldest === void 0) return false;
-				this.place(item, oldest);
-				this.incoming.push(id);
+				const victim = oldest === void 0 ? this.incoming.find((other) => !other.evicted) : void 0;
+				if (oldest === void 0 && !victim) return false;
+				this.place(item, oldest ?? victim.id);
+				this.incoming.push({
+					id,
+					item,
+					evicted: false
+				});
 				try {
-					this.queue.removeFromQueue(oldest);
+					if (victim) {
+						victim.evicted = true;
+						this.evictedIncoming.add(victim.item);
+						this.options.onEvictIncoming?.(victim.item);
+					} else this.queue.removeFromQueue(oldest);
 				} finally {
 					this.incoming.pop();
 				}
@@ -1280,21 +1612,28 @@ var QueueLimits = class {
 	/**
 	* Runs the comparator over the queue as ProcessQueue's queueItem will to place the item, passing
 	* over the item to be evicted. ProcessQueue places an item before it evicts, so a comparator that
-	* throws leaves the queue as it was; here, too, it throws before anything is evicted.
+	* throws, or changes the queue, leaves the rest of it as it was; here, too, it throws before
+	* anything is evicted.
 	*/
 	place(item, evicting) {
 		const { comparator } = this.options;
 		if (!comparator) return;
-		for (const other of this.queue) if (other.id !== evicting && comparator(item, other) < 0) return;
+		const changes = this.changes;
+		for (const other of this.queue) {
+			if (other.id === evicting) continue;
+			const order = comparator(item, other);
+			if (this.changes !== changes) throw new Error("ProcessQueue: the comparator changed the queue");
+			if (order < 0) return;
+		}
 	}
 	/** Queued items plus those awaiting a retry, which hold their places, and those being admitted */
 	count() {
 		this.awaiting.forEach((id) => this.isAwaiting(id));
-		return this.queue.length() + this.awaiting.size + this.incoming.length;
+		return this.queue.length() + this.awaiting.size + this.admitting();
 	}
 	isAwaiting(id) {
 		if (!this.awaiting.has(id)) return false;
-		if (this.queue.has(id) || this.queue.isProcessing(id)) {
+		if (this.present(id)) {
 			this.awaiting.delete(id);
 			this.refired = true;
 			return false;
@@ -1323,7 +1662,11 @@ var QueueLimits = class {
 	* with the one a listener is handling 'expired' for
 	*/
 	removalPending(id) {
-		return (this.arrivals.has(id) || this.gone.has(id)) && !this.queue.has(id) && !this.queue.isProcessing(id);
+		return (this.arrivals.has(id) || this.gone.has(id)) && !this.present(id);
+	}
+	/** Whether the id is queued or in process */
+	present(id) {
+		return this.queue.has(id) || this.queue.isProcessing(id);
 	}
 	/** The id arrives now: the newest */
 	arrive(id) {
@@ -1337,309 +1680,6 @@ var QueueLimits = class {
 		this.gone.delete(id);
 	}
 };
-// src/internal/lock.ts
-/** Thrown when another process, or this one, already has the queue directory open */
-var LockedError = class extends Error {
-	directory;
-	pid;
-	code = "ELOCKED";
-	/** @param opening - The process is still opening it too, rather than has it open */
-	constructor(directory, pid, opening = false) {
-		super(opening ? `${directory} is being opened in process ${pid} too` : `${directory} is already open in process ${pid}`);
-		this.directory = directory;
-		this.pid = pid;
-		this.name = "LockedError";
-	}
-};
-/**
-* Tries before giving up while other opens contend. An open backs off for a random time below
-* BACKOFF ms the first time, and below twice as long each time after.
-*/
-var ATTEMPTS = 6;
-var BACKOFF = 10;
-/** Unreadable content is read again this often, for about 5 seconds, before the lock counts as stale */
-var UNREADABLE_DELAY = 50;
-var UNREADABLE_RETRIES = 100;
-/**
-* The start is missing in a lock 0.1.0 wrote, and below zero if a time namespace offsets the clock.
-* The mark follows once the lock's open has the directory.
-*/
-var CONTENT = /^([1-9]\d*) ([0-9a-f]{32})(?: (-?(?:0|[1-9]\d*)))?\n(held\n)?$/;
-var MARK = "held\n";
-/** Starts this close, in microseconds, are the same process's: threads measure it a microsecond or two apart */
-var SAME_START = 1e3;
-/** processStart() reads the clock again until the uptime moved by at most this much, in microseconds, around it */
-var START_WINDOW = 20;
-var START_ATTEMPTS = 1e3;
-/** Real content is about 45 bytes; a longer lock is unreadable, and only this much of it is read */
-var MAX_CONTENT = 1024;
-/**
-* The tokens of the locks this process holds. A lock file is matched by its content, not its
-* path, so another spelling of the same directory (a symlink, an 8.3 name, a \\?\ prefix) is
-* still recognised as ours. Kept on globalThis, so the ES module and CommonJS bundles, if both
-* are loaded, share it.
-*/
-var HELD_KEY = Symbol.for("@mdaemon/persistent-queue/held-locks");
-var processHeld = globalThis[HELD_KEY] ??= /* @__PURE__ */ new Set();
-/** The tokens of locks this realm released without removing the file, which may still hold them */
-var ABANDONED_KEY = Symbol.for("@mdaemon/persistent-queue/abandoned-locks");
-var processAbandoned = globalThis[ABANDONED_KEY] ??= /* @__PURE__ */ new Set();
-var wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-/**
-* When this process started, in microseconds on the monotonic clock: the same in every thread and
-* realm of the process, which share its pid but not their globals (so not the held tokens), and
-* unchanged by changes to the system clock. Another process with the same pid, as after a
-* container restart, started at another time.
-*/
-function processStart() {
-	let best;
-	for (let attempt = 0; attempt < START_ATTEMPTS && !(best && best.window <= START_WINDOW); attempt++) {
-		const before = process.uptime() * 1e6;
-		const now = Number(process.hrtime.bigint() / 1000n);
-		const after = process.uptime() * 1e6;
-		if (!best || after - before < best.window) best = {
-			start: Math.round(now - (before + after) / 2),
-			window: after - before
-		};
-	}
-	return best.start;
-}
-/**
-* Whether a process is running. process.kill(pid, 0) checks without signalling: ESRCH means no
-* such process, and EPERM means one owned by another user. Node refuses a pid that isn't a 32-bit
-* integer itself (an ERR_ code), and no process can have one. Any other error counts as alive, so
-* an unexpected answer refuses the directory rather than sharing it.
-*/
-function isProcessAlive(pid) {
-	try {
-		process.kill(pid, 0);
-		return true;
-	} catch (error) {
-		const code = errorCode(error);
-		return code !== "ESRCH" && !code?.startsWith("ERR_");
-	}
-}
-/**
-* Locks a queue directory for this open. Throws LockedError if another open, in this process (any
-* thread of it) or another live one, has it. A lock left by a dead process, or holding this
-* process's pid but another start (a restarted container often reuses its pid), is stale.
-*/
-async function acquireLock(fs, directory, options = {}) {
-	const { pid = process.pid, isAlive = isProcessAlive, sleep = wait, held = processHeld, start = processStart(), abandoned = processAbandoned } = options;
-	const own = {
-		pid,
-		start,
-		held,
-		abandoned,
-		isAlive,
-		sleep
-	};
-	let owner = pid;
-	let claim;
-	/** The stale locks seen so far, with their tokens if readable */
-	const stale = /* @__PURE__ */ new Map();
-	try {
-		for (let attempt = 0; attempt < ATTEMPTS; attempt++) {
-			if (attempt > 0) await sleep((0, node_crypto.randomInt)(BACKOFF * 2 ** (attempt - 1)));
-			if (!claim && attempt > 0) {
-				const live = await others(fs, directory, void 0, own, sleep, stale);
-				owner = failIfHeld(directory, live) ?? owner;
-				if (live.length > 0) continue;
-			}
-			claim ??= await create(fs, directory, own);
-			const live = await others(fs, directory, claim.file, own, sleep, stale);
-			if (live.length === 0) {
-				await claim.handle.write(Buffer.from(MARK));
-				await claim.handle.datasync();
-				await claim.handle.close();
-				claim.handle = void 0;
-				if (!(await fs.readdir(directory)).includes(node_path.default.basename(claim.file))) {
-					held.delete(claim.token);
-					claim = void 0;
-					continue;
-				}
-				for (const [name, token] of stale) if (await fs.unlink(node_path.default.join(directory, name)).then(() => true, (error) => errorCode(error) === "ENOENT") && token !== void 0) abandoned.delete(token);
-				const ours = claim;
-				claim = void 0;
-				return lock(fs, ours, own);
-			}
-			owner = failIfHeld(directory, live);
-			const mine = claim.token;
-			if (live.some(({ token }) => token < mine)) {
-				await claim.handle.close();
-				const dropped = claim;
-				claim = void 0;
-				await remove(fs, dropped, own).catch(() => void 0);
-			}
-		}
-		throw new LockedError(directory, owner, true);
-	} catch (error) {
-		if (claim) {
-			if (claim.handle) await closeQuietly(claim.handle);
-			await remove(fs, claim, own).catch(() => void 0);
-		}
-		throw error;
-	}
-}
-/**
-* Throws LockedError if one of the live locks has the directory
-* @returns The pid of the first, if any: opens still checking
-*/
-function failIfHeld(directory, live) {
-	const holder = live.find(({ holds }) => holds);
-	if (holder) throw new LockedError(directory, holder.pid);
-	return live[0]?.pid;
-}
-/**
-* Reads the other locks in the directory, returning the live ones, and adding the stale ones to
-* `stale`. A lock removed as it is read is neither. A stale `lock.<token>` stays stale, as its name
-* is never used again, so one already in `stale` isn't read again; 0.1.0 reused `lock`. The locks
-* are read at once, so unreadable ones, each read again for about five seconds, take that in all.
-* (`lock` is read again at every check, but no longer waited on once found stale.)
-* @param file - This open's lock, if it has one, which is left out
-*/
-async function others(fs, directory, file, own, sleep, stale) {
-	const names = [];
-	for (const name of await fs.readdir(directory)) {
-		if (node_path.default.join(directory, name) === file || !(name === "lock" || isLockName(name) && !stale.has(name))) continue;
-		const token = name.slice(LOCK.length + 1);
-		if (own.abandoned.has(token)) stale.set(name, token);
-		else names.push(name);
-	}
-	const results = await Promise.allSettled(names.map((name) => readContent(fs, node_path.default.join(directory, name), sleep, stale.has(name) ? 0 : UNREADABLE_RETRIES)));
-	const live = [];
-	for (const [index, result] of results.entries()) {
-		if (result.status === "rejected") throw result.reason;
-		const name = names[index];
-		const content = result.value;
-		stale.delete(name);
-		if (content === "gone") continue;
-		if (content && isHeld(content, own)) live.push({
-			name,
-			pid: content.pid,
-			token: content.token,
-			holds: content.held || name === "lock"
-		});
-		else stale.set(name, content?.token);
-	}
-	return live;
-}
-/**
-* Whether readable lock content belongs to a live owner: a token this thread holds, whatever the
-* pid; our pid and start, so another thread of this process; or another live process's pid. Our
-* pid with another start, or none (0.1.0 wrote none), is from before a restart. (A lock this realm
-* couldn't remove is known stale by its name, before it is read.)
-*/
-function isHeld(content, own) {
-	if (own.held.has(content.token)) return true;
-	if (content.pid === own.pid) return content.start !== void 0 && Math.abs(content.start - own.start) <= SAME_START;
-	return own.isAlive(content.pid);
-}
-function ignoreMissing(error) {
-	if (errorCode(error) !== "ENOENT") throw error;
-}
-/**
-* Creates a lock file for this open, under a new token, with 'wx', and writes its content, leaving
-* it open, to be synced once the directory is ours. Removes it again if the write fails.
-*/
-async function create(fs, directory, own) {
-	const { pid, start, held } = own;
-	const token = (0, node_crypto.randomBytes)(16).toString("hex");
-	const file = node_path.default.join(directory, lockName(token));
-	held.add(token);
-	try {
-		const handle = await fs.open(file, "wx");
-		try {
-			await handle.write(Buffer.from(`${pid} ${token} ${start}\n`));
-			return {
-				token,
-				file,
-				handle
-			};
-		} catch (error) {
-			await closeQuietly(handle);
-			await remove(fs, {
-				token,
-				file
-			}, own).catch(() => void 0);
-			throw error;
-		}
-	} catch (error) {
-		held.delete(token);
-		throw error;
-	}
-}
-/** The largest pid any platform has: Windows' are 32-bit */
-var MAX_PID = 2 ** 32 - 1;
-/** A lock file's content, or undefined if it isn't complete, well-formed content */
-function parseContent(bytes) {
-	const match = bytes && CONTENT.exec(Buffer.from(bytes).toString("utf8"));
-	const pid = match ? Number(match[1]) : NaN;
-	const start = match?.[3] === void 0 ? void 0 : Number(match[3]);
-	if (!match || !(pid <= MAX_PID) || start !== void 0 && !Number.isSafeInteger(start)) return void 0;
-	return {
-		pid,
-		token: match[2],
-		start,
-		held: match[4] !== void 0
-	};
-}
-/**
-* The lock's content; undefined if it stays unreadable, because its owner died between creating
-* the file and writing to it, or the write never reached the disk; 'gone' if it was removed.
-* EPERM and EBUSY are read again too: Windows can't open a file being deleted while another
-* process has it open, and lists it until that process closes it, nor one that a program such as a
-* virus scanner has open without sharing it.
-* @param unreadableRetries - How often unreadable content is read again, 50 ms apart; EPERM and
-* EBUSY are read again for about five seconds whatever it is
-*/
-async function readContent(fs, file, sleep, unreadableRetries) {
-	for (let unreadable = 0, busy = 0;;) {
-		let bytes;
-		try {
-			bytes = await readSmallFile(fs, file, MAX_CONTENT);
-		} catch (error) {
-			const code = errorCode(error);
-			if (code === "ENOENT") return "gone";
-			if (!(code === "EPERM" || code === "EBUSY") || busy++ >= UNREADABLE_RETRIES) throw error;
-			await sleep(UNREADABLE_DELAY);
-			continue;
-		}
-		const content = parseContent(bytes);
-		if (content || unreadable++ >= unreadableRetries) return content;
-		await sleep(UNREADABLE_DELAY);
-	}
-}
-/**
-* Removes this open's lock, if another open hasn't removed it as stale. EPERM and EBUSY are tried
-* again for about five seconds, as Windows refuses to delete a file another program, such as a virus
-* scanner, has open without sharing it. One it can't remove is stale to this realm from now on,
-* though it has this process's pid and start; otherwise every open here would take it for one still
-* checking, or having the directory, until the process exits.
-*/
-async function remove(fs, claim, own) {
-	try {
-		for (let retry = 0;; retry++) {
-			try {
-				await fs.unlink(claim.file).catch(ignoreMissing);
-				return;
-			} catch (error) {
-				const code = errorCode(error);
-				if (!(code === "EPERM" || code === "EBUSY") || retry >= UNREADABLE_RETRIES) throw error;
-			}
-			await own.sleep(UNREADABLE_DELAY);
-		}
-	} catch (error) {
-		own.abandoned.add(claim.token);
-		throw error;
-	} finally {
-		own.held.delete(claim.token);
-	}
-}
-function lock(fs, claim, own) {
-	let releasing;
-	return { release: () => releasing ??= remove(fs, claim, own) };
-}
 // src/internal/recovery.ts
 /**
 * Rebuilds the queue's state from the checkpoint and the journals.
@@ -1661,8 +1701,7 @@ function recover({ checkpoint, journals, options = {} }) {
 	});
 	return state.snapshot();
 }
-var isObject = (value) => typeof value === "object" && value !== null && !Array.isArray(value);
-var isTime = (value) => value === void 0 || typeof value === "number" && Number.isFinite(value);
+var isOptionalTime = (value) => value === void 0 || isTime(value);
 /**
 * Checks the shape the fold relies on, and that no id is queued or in process twice.
 * ProcessQueue.deserialize checks the rest, such as the size limits, on the recovered snapshot.
@@ -1690,7 +1729,7 @@ function checkSnapshot(value, file) {
 	}
 	const itemState = listOf("itemState");
 	if (!Array.isArray(itemState)) fail("itemState is not an array");
-	for (const entry of itemState) if (!(isObject(entry) && isItemID(entry.id) && (entry.attempts === void 0 || Number.isSafeInteger(entry.attempts) && entry.attempts >= 0) && isTime(entry.retryAt) && isTime(entry.enqueuedAt))) fail(`itemState holds an invalid entry: ${describeValue(entry)}`);
+	for (const entry of itemState) if (!(isObject(entry) && isItemID(entry.id) && (entry.attempts === void 0 || isCount(entry.attempts)) && isOptionalTime(entry.retryAt) && isOptionalTime(entry.enqueuedAt))) fail(`itemState holds an invalid entry: ${describeValue(entry)}`);
 	return snapshot;
 }
 /** The queue's state as the records describe it, changed by the rules ProcessQueue follows */
@@ -1806,21 +1845,26 @@ var QueueState = class {
 		this.attempts.delete(id);
 	}
 	retry(id, attempt, retryAt) {
-		const item = this.inProcess.get(id);
-		if (!item) return;
-		this.inProcess.delete(id);
-		this.attempts.set(id, attempt);
-		this.awaiting.set(id, {
+		const item = this.leaveFailed(id, attempt);
+		if (item) this.awaiting.set(id, {
 			item,
 			retryAt
 		});
 	}
 	requeue(id, attempt) {
+		const item = this.leaveFailed(id, attempt);
+		if (item) this.insertRetry(item);
+	}
+	/**
+	* An in-process item failed `attempt` times, and leaves process to be tried again
+	* @returns The item; undefined if it wasn't in process
+	*/
+	leaveFailed(id, attempt) {
 		const item = this.inProcess.get(id);
-		if (!item) return;
+		if (!item) return void 0;
 		this.inProcess.delete(id);
 		this.attempts.set(id, attempt);
-		this.insertRetry(item);
+		return item;
 	}
 	/** An item failed for good, from wherever it was */
 	fail(item) {
@@ -1933,37 +1977,434 @@ var OrderedItems = class {
 		return items;
 	}
 };
-// src/persistentQueue.ts
-var OWN_EVENTS = ["fatal", "compactionError"];
-var COMPACT_BYTES = 16777216;
-var COMPACT_RECORDS = 1e5;
-/** After an automatic compaction fails, the next waits this long, doubling to the maximum */
-var COMPACT_BACKOFF_MIN = 1e3;
-var COMPACT_BACKOFF_MAX = 6e4;
-/** Marks a promise as handled; a caller that awaits it still sees the rejection */
-function handled(promise) {
-	promise.catch(() => void 0);
-	return promise;
+// src/internal/loader.ts
+/**
+* Runs a step of restoring the queue, naming the directory in any error but a CorruptionError
+* (which names its file): the comparator's, or ProcessQueue's own checks of the restored snapshot
+*/
+function restoring(directory, step) {
+	try {
+		return step();
+	} catch (error) {
+		if (error instanceof CorruptionError) throw error;
+		throw new Error(`PersistentQueue: can't restore the queue in ${directory}: ${error?.message ?? String(error)}`, { cause: error });
+	}
 }
+/**
+* Recovers the queue a directory holds, and the highest generation in it
+* @throws {CorruptionError} For damage, a missing checkpoint or journal included
+*/
+async function loadQueue(fs, directory, options) {
+	const checkpoint = await readCheckpoint(fs, directory);
+	const names = await fs.readdir(directory);
+	const generations = journalGenerations(names);
+	const checkpointFile = node_path.default.join(directory, CHECKPOINT);
+	if (!checkpoint && generations.length > 0) throw new CorruptionError(checkpointFile, "the checkpoint is missing, but journals exist");
+	checkNotForeign(directory, names, checkpoint !== void 0);
+	const base = checkpoint?.generation ?? 0;
+	const replayed = generations.filter((generation) => generation >= base);
+	const journals = [];
+	let torn;
+	for (const [index, generation] of replayed.entries()) {
+		const file = journalPath(directory, generation);
+		if (generation !== base + index) throw new CorruptionError(file, `journal ${base + index} is missing`);
+		const { records, validLength, size } = await readJournal(fs, file);
+		if (validLength < size && index < replayed.length - 1) throw new CorruptionError(file, "a journal before the newest has a damaged end", { offset: validLength });
+		if (validLength < size) torn = {
+			file,
+			offset: validLength,
+			bytes: size - validLength
+		};
+		journals.push({
+			file,
+			records
+		});
+	}
+	const snapshot = restoring(directory, () => recover({
+		checkpoint: checkpoint && {
+			file: checkpointFile,
+			snapshot: checkpoint.snapshot
+		},
+		journals,
+		options
+	}));
+	return {
+		snapshot: {
+			...snapshot,
+			queue: [...snapshot.inProcess, ...snapshot.queue],
+			inProcess: []
+		},
+		generation: newestGeneration(checkpoint?.generation, generations),
+		torn
+	};
+}
+// src/internal/lock.ts
+/** Thrown when another process, or this one, already has the queue directory open */
+var LockedError = class extends Error {
+	directory;
+	code = "ELOCKED";
+	constructor(directory, pid, state = "open") {
+		super(state === "open" ? `${directory} is already open in process ${pid}` : state === "opening" ? `${directory} is being opened in process ${pid} too` : `${directory} couldn't be locked, as its lock file kept being removed`);
+		this.directory = directory;
+		this.name = "LockedError";
+		if (pid !== void 0) this.pid = pid;
+	}
+};
+/**
+* Tries before giving up while other opens contend. An open backs off for a random time below
+* BACKOFF ms the first time, and below twice as long each time after.
+*/
+var ATTEMPTS = 6;
+var BACKOFF = 10;
+/** Unreadable content is read again this often, for about 5 seconds, before the lock counts as stale */
+var UNREADABLE_DELAY = 50;
+var UNREADABLE_RETRIES = 100;
+/**
+* The start is missing in a lock 0.1.0 wrote, and below zero if a time namespace offsets the clock.
+* The mark follows once the lock's open has the directory.
+*/
+var CONTENT = /^([1-9]\d*) ([0-9a-f]{32})(?: (-?(?:0|[1-9]\d*)))?\n(held\n)?$/;
+var MARK = "held\n";
+/** Starts this close, in microseconds, are the same process's: threads measure it a microsecond or two apart */
+var SAME_START = 1e3;
+/** processStart() reads the clock again until the uptime moved by at most this much, in microseconds, around it */
+var START_WINDOW = 20;
+var START_ATTEMPTS = 1e3;
+/** Real content is about 45 bytes; a longer lock is unreadable, and only this much of it is read */
+var MAX_CONTENT = 1024;
+/**
+* The tokens of the locks this process holds. A lock file is matched by its content, not its
+* path, so another spelling of the same directory (a symlink, an 8.3 name, a \\?\ prefix) is
+* still recognised as ours. Kept on globalThis, so the ES module and CommonJS bundles, if both
+* are loaded, share it.
+*/
+var HELD_KEY = Symbol.for("@mdaemon/persistent-queue/held-locks");
+var processHeld = globalThis[HELD_KEY] ??= /* @__PURE__ */ new Set();
+/** The tokens of locks this realm released without removing the file, which may still hold them */
+var ABANDONED_KEY = Symbol.for("@mdaemon/persistent-queue/abandoned-locks");
+var processAbandoned = globalThis[ABANDONED_KEY] ??= /* @__PURE__ */ new Set();
+/**
+* When this process started, in microseconds on the monotonic clock: the same in every thread and
+* realm of the process, which share its pid but not their globals (so not the held tokens), and
+* unchanged by changes to the system clock. Another process with the same pid, as after a
+* container restart, started at another time.
+*/
+function processStart() {
+	let best;
+	for (let attempt = 0; attempt < START_ATTEMPTS && !(best && best.window <= START_WINDOW); attempt++) {
+		const before = process.uptime() * 1e6;
+		const now = Number(process.hrtime.bigint() / 1000n);
+		const after = process.uptime() * 1e6;
+		if (!best || after - before < best.window) best = {
+			start: Math.round(now - (before + after) / 2),
+			window: after - before
+		};
+	}
+	return best.start;
+}
+/**
+* Whether a process is running. process.kill(pid, 0) checks without signalling: ESRCH means no
+* such process, and EPERM means one owned by another user. Node refuses a pid that isn't a 32-bit
+* integer itself (an ERR_ code), and no process can have one. Any other error counts as alive, so
+* an unexpected answer refuses the directory rather than sharing it.
+*/
+function isProcessAlive(pid) {
+	try {
+		process.kill(pid, 0);
+		return true;
+	} catch (error) {
+		const code = errorCode(error);
+		return code !== "ESRCH" && !code?.startsWith("ERR_");
+	}
+}
+/**
+* Locks a queue directory for this open. Throws LockedError if another open, in this process (any
+* thread of it) or another live one, has it. A lock left by a dead process, or holding this
+* process's pid but another start (a restarted container often reuses its pid), is stale.
+*/
+async function acquireLock(fs, directory, options = {}) {
+	const { pid = process.pid, isAlive = isProcessAlive, sleep = wait, held = processHeld, start = processStart(), abandoned = processAbandoned } = options;
+	const own = {
+		pid,
+		start,
+		held,
+		abandoned,
+		isAlive,
+		sleep
+	};
+	/** The open still checking that this one last backed off from, unless its lock was lost since */
+	let owner;
+	let claim;
+	/** The stale locks seen so far, with their tokens if readable */
+	const stale = /* @__PURE__ */ new Map();
+	try {
+		for (let attempt = 0, lost = 0; attempt < ATTEMPTS; attempt++) {
+			if (attempt > 0) await sleep((0, node_crypto.randomInt)(BACKOFF * 2 ** (attempt - 1)));
+			if (!claim && attempt > 0) {
+				const live = await others(fs, directory, void 0, own, sleep, stale);
+				owner = failIfHeld(directory, live) ?? owner;
+				if (live.length > 0) continue;
+			}
+			claim ??= await create(fs, directory, own);
+			const live = await others(fs, directory, claim.file, own, sleep, stale);
+			if (live.length === 0) {
+				await claim.handle.write(Buffer.from(MARK));
+				await claim.handle.datasync();
+				await claim.handle.close();
+				claim.handle = void 0;
+				const ours = await readContent(fs, claim.file, sleep, 0);
+				if (ours === "gone" || ours?.token !== claim.token) {
+					held.delete(claim.token);
+					claim = void 0;
+					owner = void 0;
+					if (lost++ < ATTEMPTS) attempt--;
+					continue;
+				}
+				for (const [name, token] of stale) if (await fs.unlink(node_path.default.join(directory, name)).then(() => true, (error) => errorCode(error) === "ENOENT") && token !== void 0) abandoned.delete(token);
+				const mine = claim;
+				claim = void 0;
+				return lock(fs, mine, own);
+			}
+			owner = failIfHeld(directory, live);
+			const mine = claim.token;
+			if (live.some(({ token }) => token < mine)) {
+				await claim.handle.close();
+				const dropped = claim;
+				claim = void 0;
+				await remove(fs, dropped, own).catch(() => void 0);
+			}
+		}
+		throw owner === void 0 ? new LockedError(directory, void 0, "lost") : new LockedError(directory, owner, "opening");
+	} catch (error) {
+		if (claim) await discard(fs, claim, own);
+		throw error;
+	}
+}
+/**
+* Throws LockedError if one of the live locks has the directory
+* @returns The pid of the first, if any: opens still checking
+*/
+function failIfHeld(directory, live) {
+	const holder = live.find(({ holds }) => holds);
+	if (holder) throw new LockedError(directory, holder.pid);
+	return live[0]?.pid;
+}
+/**
+* Reads the other locks in the directory, returning the live ones, and adding the stale ones to
+* `stale`. A lock removed as it is read is neither. A `lock.<token>` found stale from its content
+* stays stale, as its name is never used again, so it isn't read again. One found stale because it
+* stayed unreadable is read again at every check, though no longer waited on: its open may only
+* have stalled, and written it since. So is `lock`, as 0.1.0 reused its name. The locks are read at
+* once, so unreadable ones, each read again for about five seconds, take that in all.
+* @param file - This open's lock, if it has one, which is left out
+*/
+async function others(fs, directory, file, own, sleep, stale) {
+	const names = [];
+	for (const name of await fs.readdir(directory)) {
+		if (node_path.default.join(directory, name) === file || !(name === "lock" || isLockName(name) && stale.get(name) === void 0)) continue;
+		const token = name.slice(LOCK.length + 1);
+		if (own.abandoned.has(token)) stale.set(name, token);
+		else names.push(name);
+	}
+	const results = await Promise.allSettled(names.map((name) => readContent(fs, node_path.default.join(directory, name), sleep, stale.has(name) ? 0 : UNREADABLE_RETRIES)));
+	const live = [];
+	for (const [index, result] of results.entries()) {
+		if (result.status === "rejected") throw result.reason;
+		const name = names[index];
+		const content = result.value;
+		stale.delete(name);
+		if (content === "gone") continue;
+		if (content && isHeld(content, own)) live.push({
+			name,
+			pid: content.pid,
+			token: content.token,
+			holds: content.held || name === "lock"
+		});
+		else stale.set(name, content?.token);
+	}
+	return live;
+}
+/**
+* Whether readable lock content belongs to a live owner: a token this thread holds, whatever the
+* pid; our pid and start, so another thread of this process; or another live process's pid. Our
+* pid with another start, or none (0.1.0 wrote none), is from before a restart. (A lock this realm
+* couldn't remove is known stale by its name, before it is read.)
+*/
+function isHeld(content, own) {
+	if (own.held.has(content.token)) return true;
+	if (content.pid === own.pid) return content.start !== void 0 && Math.abs(content.start - own.start) <= SAME_START;
+	return own.isAlive(content.pid);
+}
+/**
+* Creates a lock file for this open, under a new token, with 'wx', and writes its content, leaving
+* it open, to be synced once the directory is ours. Removes it again if the write fails.
+*/
+async function create(fs, directory, own) {
+	const { pid, start, held } = own;
+	const token = (0, node_crypto.randomBytes)(16).toString("hex");
+	const file = node_path.default.join(directory, lockName(token));
+	held.add(token);
+	try {
+		const handle = await fs.open(file, "wx");
+		try {
+			await handle.write(Buffer.from(`${pid} ${token} ${start}\n`));
+			return {
+				token,
+				file,
+				handle
+			};
+		} catch (error) {
+			await discard(fs, {
+				token,
+				file,
+				handle
+			}, own);
+			throw error;
+		}
+	} catch (error) {
+		held.delete(token);
+		throw error;
+	}
+}
+/** The largest pid any platform has: Windows' are 32-bit */
+var MAX_PID = 2 ** 32 - 1;
+/** A lock file's content, or undefined if it isn't complete, well-formed content */
+function parseContent(bytes) {
+	const match = bytes && CONTENT.exec(Buffer.from(bytes).toString("utf8"));
+	const pid = match ? Number(match[1]) : NaN;
+	const start = match?.[3] === void 0 ? void 0 : Number(match[3]);
+	if (!match || !(pid <= MAX_PID) || start !== void 0 && !Number.isSafeInteger(start)) return void 0;
+	return {
+		pid,
+		token: match[2],
+		start,
+		held: match[4] !== void 0
+	};
+}
+/**
+* Whether Windows refused a file for a moment: one being deleted while another process has it
+* open, or one a program such as a virus scanner has open without sharing it
+*/
+function isBusy(error) {
+	const code = errorCode(error);
+	return code === "EPERM" || code === "EBUSY";
+}
+/**
+* The lock's content; undefined if it stays unreadable, because its owner died between creating
+* the file and writing to it, or the write never reached the disk; 'gone' if it was removed.
+* EPERM and EBUSY are read again too: Windows can't open a file being deleted while another
+* process has it open, and lists it until that process closes it, nor one that a program such as a
+* virus scanner has open without sharing it.
+* @param unreadableRetries - How often unreadable content is read again, 50 ms apart; EPERM and
+* EBUSY are read again for about five seconds whatever it is
+*/
+async function readContent(fs, file, sleep, unreadableRetries) {
+	for (let unreadable = 0, busy = 0;;) {
+		let bytes;
+		try {
+			bytes = await readSmallFile(fs, file, MAX_CONTENT);
+		} catch (error) {
+			if (errorCode(error) === "ENOENT") return "gone";
+			if (!isBusy(error) || busy++ >= UNREADABLE_RETRIES) throw error;
+			await sleep(UNREADABLE_DELAY);
+			continue;
+		}
+		const content = parseContent(bytes);
+		if (content || unreadable++ >= unreadableRetries) return content;
+		await sleep(UNREADABLE_DELAY);
+	}
+}
+/**
+* Removes this open's lock, if another open hasn't removed it as stale. EPERM and EBUSY are tried
+* again for about five seconds, as Windows refuses to delete a file another program, such as a virus
+* scanner, has open without sharing it. One it can't remove is stale to this realm from now on,
+* though it has this process's pid and start; otherwise every open here would take it for one still
+* checking, or having the directory, until the process exits.
+*/
+async function remove(fs, claim, own) {
+	try {
+		for (let retry = 0;; retry++) {
+			try {
+				await fs.unlink(claim.file).catch(ignoreMissing);
+				return;
+			} catch (error) {
+				if (!isBusy(error) || retry >= UNREADABLE_RETRIES) throw error;
+			}
+			await own.sleep(UNREADABLE_DELAY);
+		}
+	} catch (error) {
+		own.abandoned.add(claim.token);
+		throw error;
+	} finally {
+		own.held.delete(claim.token);
+	}
+}
+/** Closes and removes a lock after a failure, which is the error to report: theirs are ignored */
+async function discard(fs, claim, own) {
+	if (claim.handle) await closeQuietly(claim.handle);
+	await remove(fs, claim, own).catch(() => void 0);
+}
+function lock(fs, claim, own) {
+	let releasing;
+	return { release: () => releasing ??= remove(fs, claim, own) };
+}
+// src/internal/options.ts
 /** Checks the options before anything touches the disk; ProcessQueue checks its own */
 function resolveOptions(options) {
 	if (typeof options !== "object" || options === null) throw new TypeError("PersistentQueue: options must be an object");
-	const { directory, worker, paused = false, ...queueOptions } = options;
+	const { directory, worker, paused = false, trust = {}, ...queueOptions } = options;
 	if (typeof directory !== "string" || directory === "") throw new TypeError("PersistentQueue: options.directory must be a non-empty string");
 	if (worker !== void 0 && typeof worker !== "function") throw new TypeError("PersistentQueue: options.worker must be a function when given");
+	if (typeof trust !== "object" || trust === null || Array.isArray(trust)) throw new TypeError("PersistentQueue: options.trust must be an object when given");
+	const unknown = Object.keys(trust).find((name) => ![
+		"owners",
+		"groups",
+		"everyone"
+	].includes(name));
+	if (unknown !== void 0) throw new TypeError(`PersistentQueue: options.trust has no "${unknown}"; its exceptions are owners, groups and everyone`);
+	const ids = (name, kind) => {
+		const given = trust[name] ?? [];
+		if (!Array.isArray(given) || !given.every(isCount)) throw new TypeError(`PersistentQueue: options.trust.${name} must be an array of ${kind} ids, integers of 0 or more, when given`);
+		return [...given];
+	};
+	const owners = ids("owners", "user");
+	const groups = ids("groups", "group");
+	const everyone = trust.everyone ?? false;
+	if (typeof everyone !== "boolean") throw new TypeError("PersistentQueue: options.trust.everyone must be a boolean when given");
 	new _mdaemon_process_queue.default({
 		...queueOptions,
 		worker
 	});
+	const { comparator, retryDelay } = queueOptions;
+	if (comparator) queueOptions.comparator = (a, b) => convertible(() => Number(comparator(a, b)));
+	if (typeof retryDelay === "function") queueOptions.retryDelay = (attempt) => convertible(() => Number(retryDelay(attempt)));
 	return {
 		directory: node_path.default.resolve(directory),
 		worker,
 		paused,
+		trust: {
+			owners,
+			groups,
+			everyone
+		},
 		maxSize: queueOptions.maxSize ?? 1e3,
 		overflowStrategy: queueOptions.overflowStrategy ?? "reject",
 		emplace: queueOptions.emplace ?? false,
 		queueOptions
 	};
+}
+/**
+* Runs a user function ProcessQueue calls, rethrowing what it throws, unless String can't convert it
+* (an object with no prototype, say): that becomes an Error. ProcessQueue makes an Error of a
+* comparator's or retryDelay's throw with Error(String(value)), which would throw in turn, and leave
+* an item in process for good, lose it from memory, or, in a retry timer, crash the process.
+*/
+function convertible(run) {
+	try {
+		return run();
+	} catch (error) {
+		throw error;
+	}
 }
 /**
 * An item as it is stored: its JSON form, so the queue in memory and on disk always agree.
@@ -1986,40 +2427,27 @@ function toStored(item) {
 		json
 	};
 }
+// src/persistentQueue.ts
+var OWN_EVENTS = [
+	"fatal",
+	"compactionError",
+	"tornWrite"
+];
 var CLOSED = "The queue is closed";
-/**
-* Runs a step of restoring the queue, naming the directory in any error but a CorruptionError
-* (which names its file): the comparator's, or ProcessQueue's own checks of the restored snapshot
-*/
-function restoring(directory, step) {
-	try {
-		return step();
-	} catch (error) {
-		if (error instanceof CorruptionError) throw error;
-		throw new Error(`PersistentQueue: can't restore the queue in ${directory}: ${error?.message ?? String(error)}`, { cause: error });
-	}
-}
 /**
 * A durable job queue: a ProcessQueue whose every change is written to a journal on disk before
 * the call that made it resolves, and which recovers from that journal after a crash.
 */
 var PersistentQueue = class PersistentQueue {
-	fs;
 	options;
 	queue;
 	journal;
-	generation;
 	limits;
 	lock;
-	thresholds;
 	state = "open";
 	closing;
-	/** The compaction running now; callers share it */
-	compacting;
-	compactionScheduled = false;
-	compactionBackoff = 0;
-	/** Tries an automatic compaction again, after one failed; none starts meanwhile */
-	compactionRetry;
+	/** Compacts, and owns the generations of the checkpoint and journal files */
+	compactor;
 	/** The disk failure that stopped the queue, if one did */
 	failure;
 	/**
@@ -2030,11 +2458,8 @@ var PersistentQueue = class PersistentQueue {
 	/** Checks for runs past processingTimeout */
 	timer;
 	recording = true;
-	/**
-	* The user's handlers of each event, on() ones and once() ones. Each registration has a token, so
-	* a handler removed and added again during an emit counts as a new one, as in ProcessQueue.
-	*/
-	registry = /* @__PURE__ */ new Map();
+	/** The user's handlers of each event */
+	events;
 	/** Set while close() clears up, so no user handler sees it */
 	silenced = false;
 	/** The current lease of each taken item; one that is gone, or replaced, is stale */
@@ -2045,12 +2470,16 @@ var PersistentQueue = class PersistentQueue {
 	quietEvent;
 	/** Counts pause() calls, so a release can tell that a listener paused the queue meanwhile */
 	pauses = 0;
+	/** The 'empty' and 'drain' hidden while an eviction ran, emitted after it if still so */
+	hiddenWhileEvicting = /* @__PURE__ */ new Set();
 	/** Set while a release holds the queue paused, with the pause() count then */
 	hold;
 	/** Counts clear() calls, so a take can tell that a listener cleared what it took */
 	clears = 0;
 	/** The clear() count when each item was last taken: a take leases only what no clear has released since */
 	takenAt = /* @__PURE__ */ new WeakMap();
+	/** The current worker run of each item, until it times out: a run that timed out before it started doesn't start */
+	currentRuns = /* @__PURE__ */ new Map();
 	/** User worker runs, including the time each waits for its take to reach the disk */
 	running = /* @__PURE__ */ new Set();
 	/** Expired ids whose delete record was written early, before an 'expired' listener's put of the id; their own is skipped */
@@ -2060,14 +2489,19 @@ var PersistentQueue = class PersistentQueue {
 	/** The newest journal promise watched for a failure */
 	watched;
 	constructor(fs, options, queue, journal, generation, limits, lock, thresholds) {
-		this.fs = fs;
 		this.options = options;
 		this.queue = queue;
 		this.journal = journal;
-		this.generation = generation;
 		this.limits = limits;
 		this.lock = lock;
-		this.thresholds = thresholds;
+		this.events = new EventRegistry(options.queueOptions.onListenerError);
+		this.compactor = new Compactor(fs, options.directory, journal, generation, thresholds, {
+			snapshot: () => this.queue.serialize(),
+			failure: () => this.failure,
+			fail: (error) => this.fail(error),
+			isOpen: () => this.state === "open",
+			onError: (error) => this.emit("compactionError", error)
+		});
 	}
 	/**
 	* Opens a queue directory, making it if needed, and recovers the queue it holds. Processing
@@ -2083,22 +2517,30 @@ var PersistentQueue = class PersistentQueue {
 	static async _open(options, internals = {}) {
 		const given = resolveOptions(options);
 		const fs = internals.fs ?? nodeFileSystem;
-		await checkLinks(fs, given.directory);
+		const { trust } = given;
+		await checkLinks(fs, given.directory, { trust });
 		await ensureDirectory(fs, given.directory);
-		await checkLinks(fs, given.directory);
+		await checkLinks(fs, given.directory, {
+			mustExist: true,
+			trust
+		});
 		const directory = await fs.realpath(given.directory);
+		await checkLinks(fs, directory, {
+			mustExist: true,
+			trust
+		});
 		const resolved = {
 			...given,
 			directory
 		};
-		await checkDirectory(fs, directory);
+		await checkDirectory(fs, directory, trust);
 		const names = await fs.readdir(directory);
 		checkNotForeign(directory, names, names.includes(CHECKPOINT));
 		const lock = await acquireLock(fs, directory, internals.lock);
 		let queue;
 		let journal;
 		try {
-			const { snapshot, generation: last } = await PersistentQueue.load(fs, resolved);
+			const { snapshot, generation: last, torn } = await loadQueue(fs, directory, resolved.queueOptions);
 			const owner = {};
 			const worker = resolved.worker && ((item) => owner.queue.work(item));
 			queue = restoring(directory, () => _mdaemon_process_queue.default.deserialize(snapshot, {
@@ -2107,9 +2549,11 @@ var PersistentQueue = class PersistentQueue {
 				worker
 			}));
 			queue.pause();
+			const onEvictIncoming = (item) => owner.queue.deliver("removed", [item]);
 			const limits = new QueueLimits(queue, {
 				...resolved,
-				comparator: resolved.queueOptions.comparator
+				comparator: resolved.queueOptions.comparator,
+				onEvictIncoming
 			});
 			limits.restore(snapshot);
 			const generation = last + 1;
@@ -2117,15 +2561,16 @@ var PersistentQueue = class PersistentQueue {
 				generation,
 				snapshot: queue.serialize()
 			});
-			journal = await JournalWriter.open(fs, node_path.default.join(directory, journalName(generation)));
+			journal = await JournalWriter.open(fs, journalPath(directory, generation));
 			const thresholds = {
-				bytes: internals.compactBytes ?? COMPACT_BYTES,
-				records: internals.compactRecords ?? COMPACT_RECORDS
+				bytes: internals.compactBytes ?? DEFAULT_THRESHOLDS.bytes,
+				records: internals.compactRecords ?? DEFAULT_THRESHOLDS.records
 			};
 			const self = new PersistentQueue(fs, resolved, queue, journal, generation, limits, lock, thresholds);
 			owner.queue = self;
-			await self.deleteOldFiles();
+			await self.compactor.deleteOldFiles();
 			self.start();
+			if (torn) setImmediate(() => self.emit("tornWrite", torn));
 			return self;
 		} catch (error) {
 			queue?.clear();
@@ -2134,45 +2579,6 @@ var PersistentQueue = class PersistentQueue {
 			throw error;
 		}
 	}
-	/** Recovers the snapshot the directory holds, and the highest generation in it (-1 for none) */
-	static async load(fs, options) {
-		const { directory } = options;
-		const checkpoint = await readCheckpoint(fs, directory);
-		const names = await fs.readdir(directory);
-		const generations = journalGenerations(names);
-		const checkpointFile = node_path.default.join(directory, CHECKPOINT);
-		if (!checkpoint && generations.length > 0) throw new CorruptionError(checkpointFile, "the checkpoint is missing, but journals exist");
-		checkNotForeign(directory, names, checkpoint !== void 0);
-		const base = checkpoint?.generation ?? 0;
-		const replayed = generations.filter((generation) => generation >= base);
-		const journals = [];
-		for (const [index, generation] of replayed.entries()) {
-			const file = node_path.default.join(directory, journalName(generation));
-			if (generation !== base + index) throw new CorruptionError(file, `journal ${base + index} is missing`);
-			const { records, validLength, size } = await readJournal(fs, file);
-			if (validLength < size && index < replayed.length - 1) throw new CorruptionError(file, "a journal before the newest has a damaged end", { offset: validLength });
-			journals.push({
-				file,
-				records
-			});
-		}
-		const snapshot = restoring(directory, () => recover({
-			checkpoint: checkpoint && {
-				file: checkpointFile,
-				snapshot: checkpoint.snapshot
-			},
-			journals,
-			options: options.queueOptions
-		}));
-		return {
-			snapshot: {
-				...snapshot,
-				queue: [...snapshot.inProcess, ...snapshot.queue],
-				inProcess: []
-			},
-			generation: newestGeneration(checkpoint?.generation, generations)
-		};
-	}
 	/**
 	* Records every change from now on, re-queues timed-out items, then starts processing unless
 	* opened paused. These listeners come before any user listener.
@@ -2180,7 +2586,7 @@ var PersistentQueue = class PersistentQueue {
 	start() {
 		recordEvents(this.queue, (record, expired) => this.write(record, expired));
 		this.queue.on("processing", (taken) => {
-			for (const item of Array.isArray(taken) ? taken : [taken]) this.takenAt.set(item, this.clears);
+			for (const item of asList(taken)) this.takenAt.set(item, this.clears);
 		});
 		this.queue.on("done", (item) => {
 			if (item) this.leases.delete(item.id);
@@ -2188,6 +2594,7 @@ var PersistentQueue = class PersistentQueue {
 		});
 		this.queue.on("timeout", (item) => {
 			this.leases.delete(item.id);
+			this.currentRuns.delete(item.id);
 			this.requeue(item);
 		});
 		const timeout = this.options.queueOptions.processingTimeout ?? 0;
@@ -2314,17 +2721,13 @@ var PersistentQueue = class PersistentQueue {
 		return {
 			item: structuredClone(item),
 			ack: async () => {
-				this.checkOpen();
-				if (this.leases.get(id) !== token) return false;
-				this.leases.delete(id);
+				if (!this.endLease(id, token)) return false;
 				this.queue.doneProcessing(id);
 				await this.durable();
 				return true;
 			},
 			release: async () => {
-				this.checkOpen();
-				if (this.leases.get(id) !== token) return false;
-				this.leases.delete(id);
+				if (!this.endLease(id, token)) return false;
 				const holding = !this.queue.isPaused();
 				if (holding) {
 					this.quietly("paused", () => this.queue.pause());
@@ -2347,6 +2750,17 @@ var PersistentQueue = class PersistentQueue {
 				return true;
 			}
 		};
+	}
+	/**
+	* Ends a lease, if it is the item's current one
+	* @returns False if it is stale
+	* @throws Unless the queue is open, or closing with workers still running
+	*/
+	endLease(id, token) {
+		this.checkOpen();
+		if (this.leases.get(id) !== token) return false;
+		this.leases.delete(id);
+		return true;
 	}
 	/** Copies of the queued items, in processing order */
 	getQueue() {
@@ -2374,7 +2788,7 @@ var PersistentQueue = class PersistentQueue {
 	}
 	/**
 	* Registers a handler for an event: ProcessQueue's (typed as its ProcessQueueEvents), or
-	* 'fatal' or 'compactionError'. Registering a handler again changes nothing; on() and once()
+	* 'fatal', 'compactionError' or 'tornWrite'. Registering a handler again changes nothing; on() and once()
 	* registrations are separate, as in ProcessQueue.
 	*/
 	on(event, handler) {
@@ -2386,39 +2800,16 @@ var PersistentQueue = class PersistentQueue {
 	}
 	/** Removes a handler registered with on() or once(), or both */
 	off(event, handler) {
-		const registered = this.registry.get(event);
-		registered?.on.delete(handler);
-		registered?.once.delete(handler);
+		this.events.remove(event, handler);
 	}
 	listen(mode, event, handler) {
-		let registered = this.registry.get(event);
-		if (!registered) {
-			registered = {
-				on: /* @__PURE__ */ new Map(),
-				once: /* @__PURE__ */ new Map()
-			};
-			this.registry.set(event, registered);
-			if (!OWN_EVENTS.includes(event)) this.queue.on(event, ((...args) => this.deliver(event, args)));
-		}
-		if (!registered[mode].has(handler)) registered[mode].set(handler, Symbol(event));
+		if (this.events.add(mode, event, handler) && !OWN_EVENTS.includes(event)) this.queue.on(event, ((...args) => this.deliver(event, args)));
 	}
-	/**
-	* Calls an event's handlers as ProcessQueue's own event bus does: the on() handlers, then the
-	* once() ones; a handler added during the emit is first called on the next one, and one removed
-	* during it isn't called. Each handler's error goes to onListenerError, and the others still run.
-	*/
+	/** Calls an event's handlers, unless it is one the user's handlers don't see */
 	deliver(event, args) {
-		const registered = this.registry.get(event);
-		if (!registered || this.silenced || this.hidden(event, args)) return;
+		if (!this.events.has(event) || this.silenced || this.hidden(event, args)) return;
 		if (this.failure && !OWN_EVENTS.includes(event)) return;
-		const always = [...registered.on];
-		const once = [...registered.once];
-		for (const [handler, token] of always) if (registered.on.get(handler) === token) this.call(event, handler, args);
-		for (const [handler, token] of once) {
-			if (registered.once.get(handler) !== token) continue;
-			registered.once.delete(handler);
-			this.call(event, handler, args);
-		}
+		this.events.emit(event, args);
 	}
 	/**
 	* What a release hides from the user's handlers: its item's done, and the moment ProcessQueue
@@ -2431,17 +2822,14 @@ var PersistentQueue = class PersistentQueue {
 			return true;
 		}
 		if (event === "done") return this.releasing.size > 0 && args[0] !== void 0 && this.releasing.has(args[0].id);
-		return (event === "empty" || event === "drain") && (this.releasing.size > 0 || this.limits.evicting);
-	}
-	call(event, handler, args) {
-		try {
-			handler(...args);
-		} catch (listenerError) {
-			const report = this.options.queueOptions.onListenerError ?? ((thrown) => console.error(`PersistentQueue: "${event}" listener threw`, thrown));
-			try {
-				report(listenerError, event);
-			} catch {}
+		if (event !== "empty" && event !== "drain") return false;
+		if (this.releasing.size > 0) return true;
+		if (!this.limits.evicting) {
+			this.hiddenWhileEvicting.delete(event);
+			return false;
 		}
+		this.hiddenWhileEvicting.add(event);
+		return true;
 	}
 	/**
 	* Pauses or resumes the queue for the wrapper's own purposes: the event it emits first is hidden
@@ -2449,7 +2837,7 @@ var PersistentQueue = class PersistentQueue {
 	* pause or resume the queue themselves.
 	*/
 	quietly(event, change) {
-		this.quietEvent = this.registry.has(event) ? event : void 0;
+		this.quietEvent = this.events.has(event) ? event : void 0;
 		try {
 			change();
 		} finally {
@@ -2457,8 +2845,8 @@ var PersistentQueue = class PersistentQueue {
 		}
 	}
 	/** Calls the handlers of one of the queue's own events */
-	emit(event, error) {
-		this.deliver(event, [error]);
+	emit(event, value) {
+		this.deliver(event, [value]);
 	}
 	/**
 	* Compacts now: the queue's state becomes a new checkpoint, later changes go to a new journal,
@@ -2466,80 +2854,23 @@ var PersistentQueue = class PersistentQueue {
 	* write rejects but isn't fatal; a failed journal is, as always.
 	*/
 	compact() {
-		try {
-			this.checkOpen(false);
-		} catch (error) {
-			return handled(Promise.reject(error));
-		}
-		return this.compaction();
-	}
-	compaction() {
-		this.compacting ??= handled(this.compactNow().finally(() => {
-			this.compacting = void 0;
-		}));
-		return this.compacting;
-	}
-	async compactNow() {
-		const generation = this.generation + 1;
-		const checkpoint = encodeCheckpoint({
-			generation,
-			snapshot: this.queue.serialize()
-		});
-		const rotated = this.journal.rotate(node_path.default.join(this.options.directory, journalName(generation)));
-		this.generation = generation;
-		try {
-			await rotated;
-		} catch (error) {
-			this.fail(error);
-			throw error;
-		}
-		await writeCheckpoint(this.fs, this.options.directory, checkpoint, { abort: () => this.failure });
-		if (this.failure) throw this.failure.error;
-		await this.deleteOldFiles();
-		this.compactionBackoff = 0;
-		clearTimeout(this.compactionRetry);
-		this.compactionRetry = void 0;
-	}
-	/** Starts a compaction soon, outside ProcessQueue's event, if the journal has grown enough */
-	scheduleCompaction() {
-		if (this.compactionScheduled || this.compacting || this.compactionRetry || this.state !== "open" || this.failure) return;
-		if (this.journal.bytes < this.thresholds.bytes && this.journal.records < this.thresholds.records) return;
-		this.compactionScheduled = true;
-		setImmediate(() => {
-			this.compactionScheduled = false;
-			this.autoCompact();
-		});
-	}
-	/**
-	* Compacts, unless the queue stopped. One that fails is tried again on a timer, after a second,
-	* then after waits that double, up to a minute; the old journals hold everything meanwhile.
-	*/
-	autoCompact() {
-		if (this.state !== "open" || this.failure) return;
-		this.compaction().catch((error) => {
-			if (this.failure) return;
-			if (this.state === "open") {
-				this.compactionBackoff = Math.min(COMPACT_BACKOFF_MAX, Math.max(COMPACT_BACKOFF_MIN, this.compactionBackoff * 2));
-				this.compactionRetry = setTimeout(() => {
-					this.compactionRetry = void 0;
-					this.autoCompact();
-				}, this.compactionBackoff);
-				this.compactionRetry.unref?.();
-			}
-			this.emit("compactionError", error);
-		});
+		return this.unlessClosed(() => this.compactor.compact());
 	}
 	/**
 	* Resolves when nothing is queued, in process or awaiting a retry. Rejects if the queue fails
 	* or closes first, since a stopped queue may never become idle.
 	*/
 	onIdle() {
+		return this.unlessClosed(() => this.idle());
+	}
+	/** Runs what would start work or wait for it, or rejects as checkOpen(false) throws */
+	unlessClosed(run) {
 		try {
 			this.checkOpen(false);
 		} catch (error) {
 			return handled(Promise.reject(error));
 		}
-		return this.idle();
+		return run();
 	}
 	idle() {
 		return new Promise((resolve, reject) => {
@@ -2580,25 +2911,19 @@ var PersistentQueue = class PersistentQueue {
 		this.state = "closing";
 		this.end(/* @__PURE__ */ new Error(CLOSED));
 		clearInterval(this.timer);
-		clearTimeout(this.compactionRetry);
-		this.compactionRetry = void 0;
+		this.compactor.stopRetrying();
 		this.queue.pause();
-		await this.compacting?.catch(() => void 0);
+		await this.compactor.idle();
 		while (this.running.size > 0) await Promise.allSettled([...this.running]);
 		this.recording = false;
+		this.compactor.dropUnwritten();
 		try {
 			if (this.failure) {
 				await this.journal.close().catch(() => void 0);
 				return;
 			}
 			await this.journal.close();
-			const generation = this.generation + 1;
-			await writeCheckpoint(this.fs, this.options.directory, {
-				generation,
-				snapshot: this.queue.serialize()
-			});
-			this.generation = generation;
-			await this.deleteOldFiles();
+			await this.compactor.writeFinal();
 		} finally {
 			this.silenced = true;
 			this.queue.clear();
@@ -2616,15 +2941,17 @@ var PersistentQueue = class PersistentQueue {
 	}
 	/**
 	* The wrapped worker: the user's runs only once the take is on disk, with a copy of the item, and
-	* not at all if a clear() took the item away meanwhile. What it throws that isn't an Error becomes
+	* not at all if a clear() took the item away meanwhile, or it timed out. What it throws that isn't an Error becomes
 	* one here, as ProcessQueue would make it with Error(String(value)): String can throw, and
 	* ProcessQueue would then leave the item in process for good.
 	*/
 	work(item) {
 		const clears = this.clears;
+		const token = {};
+		this.currentRuns.set(item.id, token);
 		const run = (async () => {
 			await this.durable();
-			if (this.clears !== clears) return;
+			if (this.clears !== clears || this.currentRuns.get(item.id) !== token) return;
 			try {
 				await this.options.worker(structuredClone(item));
 			} catch (error) {
@@ -2634,6 +2961,7 @@ var PersistentQueue = class PersistentQueue {
 		this.running.add(run);
 		const forget = () => {
 			this.running.delete(run);
+			if (this.currentRuns.get(item.id) === token) this.currentRuns.delete(item.id);
 		};
 		run.then(forget, forget);
 		return run;
@@ -2660,6 +2988,20 @@ var PersistentQueue = class PersistentQueue {
 	* @throws {Error} If the queue is full with 'reject', or the comparator throws
 	*/
 	addStored(stored) {
+		try {
+			return this.admitAndQueue(stored);
+		} finally {
+			if (!this.limits.evicting && this.hiddenWhileEvicting.size > 0) {
+				const hidden = this.hiddenWhileEvicting;
+				const empty = hidden.has("empty") && this.queue.length() === 0;
+				const drain = hidden.has("drain") && this.isIdle();
+				hidden.clear();
+				if (empty) this.deliver("empty", []);
+				if (drain) this.deliver("drain", []);
+			}
+		}
+	}
+	admitAndQueue(stored) {
 		const { id } = stored.item;
 		if (this.limits.removalPending(id)) {
 			this.write({
@@ -2668,11 +3010,11 @@ var PersistentQueue = class PersistentQueue {
 			});
 			this.deletedEarly.add(id);
 		}
-		const present = () => this.queue.has(id) || this.queue.isProcessing(id);
-		const before = present();
+		const before = this.limits.present(id);
 		const clears = this.clears;
 		if (!this.limits.admit(stored.item)) return false;
-		if (!before && present() || this.clears !== clears) return true;
+		if (this.limits.wasEvicted(stored.item)) return true;
+		if (!before && this.limits.present(id) || this.clears !== clears) return true;
 		return this.queueStored(stored);
 	}
 	/**
@@ -2728,7 +3070,7 @@ var PersistentQueue = class PersistentQueue {
 			this.fail(error);
 			return;
 		}
-		this.scheduleCompaction();
+		this.compactor.schedule();
 	}
 	/**
 	* Stops the queue for good after a disk failure: no user worker starts, every call rejects with
@@ -2741,12 +3083,6 @@ var PersistentQueue = class PersistentQueue {
 		this.queue.pause();
 		this.emit("fatal", error);
 		this.close();
-	}
-	/** Deletes the journals before the current generation, and a leftover checkpoint temp file */
-	async deleteOldFiles() {
-		const { directory } = this.options;
-		const old = (await listJournals(this.fs, directory).catch(() => [])).filter((generation) => generation < this.generation);
-		for (const file of [...old.map(journalName), CHECKPOINT_TEMP]) await this.fs.unlink(node_path.default.join(directory, file)).catch(() => void 0);
 	}
 	/**
 	* Throws unless the queue is open, or close() is still waiting for running workers: they, and

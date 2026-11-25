@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync,
 import fsp from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { createNodeFileSystem, errorCode, nodeFileSystem as fs, plainPath, wrapHandle } from './fileSystem';
+import { DIRECTORY_MODE, FILE_MODE, createNodeFileSystem, errorCode, ignoreMissing, nodeFileSystem as fs, plainPath, wrapHandle } from './fileSystem';
 
 let dir: string;
 
@@ -283,5 +283,21 @@ describe('errorCode', () => {
     expect(errorCode(new Error('x'))).toBeUndefined();
     expect(errorCode('EIO')).toBeUndefined();
     expect(errorCode(null)).toBeUndefined();
+  });
+});
+
+describe('FILE_MODE and DIRECTORY_MODE', () => {
+  test("are the modes of what the queue creates: its owner's only", () => {
+    expect(FILE_MODE).toBe(0o600);
+    expect(DIRECTORY_MODE).toBe(0o700);
+  });
+});
+
+describe('ignoreMissing', () => {
+  test('ignores ENOENT, and rethrows any other error', () => {
+    expect(ignoreMissing(Object.assign(new Error('x'), { code: 'ENOENT' }))).toBeUndefined();
+    const other = Object.assign(new Error('x'), { code: 'EACCES' });
+    expect(() => ignoreMissing(other)).toThrow(other);
+    expect(() => ignoreMissing('ENOENT')).toThrow();
   });
 });

@@ -1,6 +1,81 @@
 import ProcessQueue from '@mdaemon/process-queue';
 import fc from 'fast-check';
-import { parseRecord, putJson, recordEvents, type JournalRecord } from './records';
+import { asList, isCount, isObject, isTime, nestsWithin, parseRecord, putJson, recordEvents, type JournalRecord } from './records';
+
+describe('nestsWithin', () => {
+  test.each([
+    [1, 1, true],
+    [{ a: 1 }, 1, true],
+    [{ a: [1] }, 1, false],
+    [{ a: [1] }, 2, true],
+    [[[[{}]]], 3, false],
+    [[[[{}]]], 4, true],
+  ])('measures %j against %i levels', (value, max, expected) => {
+    expect(nestsWithin(value, max)).toBe(expected);
+  });
+
+  test('measures a value nested too deeply for the stack', () => {
+    let deep: unknown = 1;
+    for (let level = 0; level < 100_000; level++)
+      deep = [deep];
+    expect(nestsWithin(deep, 100_000)).toBe(true);
+    expect(nestsWithin(deep, 99_999)).toBe(false);
+  });
+
+  // It kept an entry for each value still to see, numbers and strings too: about 50 bytes each, so
+  // a 57 MiB array of numbers took gigabytes, or ended the process, at add() and at open
+  test('keeps nothing for the plain values still to see, only for the objects', () => {
+    const size = 2_000_000;
+    const values: unknown[] = new Array(size - 1).fill(1);
+    let grown = Infinity;
+    let baseline = 0;
+    // Seen first, while all the rest is still to see
+    values.push(new Proxy({}, {
+      ownKeys: target => {
+        grown = process.memoryUsage().heapUsed - baseline;
+        return Reflect.ownKeys(target);
+      },
+    }));
+    baseline = process.memoryUsage().heapUsed;
+    expect(nestsWithin(values, 2)).toBe(true);
+    expect(grown).toBeLessThan(size * 8);
+  });
+});
+
+describe('isObject', () => {
+  test('is true for an object, and false for null, an array or a value that is no object', () => {
+    expect(isObject({})).toBe(true);
+    expect(isObject({ id: 1 })).toBe(true);
+    for (const value of [null, undefined, [], [1], 'x', 1, true])
+      expect(isObject(value)).toBe(false);
+  });
+});
+
+describe('isCount', () => {
+  test('is true for a safe integer of 0 or more, and false for anything else', () => {
+    for (const value of [0, 1, Number.MAX_SAFE_INTEGER])
+      expect(isCount(value)).toBe(true);
+    for (const value of [-1, 1.5, Number.MAX_SAFE_INTEGER + 1, NaN, Infinity, '1', null, undefined, 1n])
+      expect(isCount(value)).toBe(false);
+  });
+});
+
+describe('isTime', () => {
+  test('is true for a finite number, and false for anything else', () => {
+    for (const value of [0, -1, 1.5, Date.now()])
+      expect(isTime(value)).toBe(true);
+    for (const value of [NaN, Infinity, -Infinity, '1', null, undefined, 1n])
+      expect(isTime(value)).toBe(false);
+  });
+});
+
+describe('asList', () => {
+  test("is a 'processing' event's items as a list: the list it was given, or the one item in one", () => {
+    const items = [{ id: 1 }, { id: 2 }];
+    expect(asList(items)).toBe(items);
+    expect(asList({ id: 1 })).toEqual([{ id: 1 }]);
+  });
+});
 
 describe('putJson', () => {
   // Keys JSON orders or treats specially: array indexes come first, whatever order they were added in
@@ -36,6 +111,9 @@ describe('parseRecord', () => {
     { op: 'retry', id: 1, attempt: 2, retryAt: 5000 },
     { op: 'requeue', id: 1, attempt: 1 },
     { op: 'dead', item: { id: 1 }, error: 'boom' },
+    // 0.1.0 wrote the error's message as it was; nothing reads it back
+    { op: 'dead', item: { id: 1 }, error: 42 },
+    { op: 'dead', item: { id: 1 } },
     { op: 'release', id: 0 },
     { op: 'clear' },
     { op: 'clearDead' },
@@ -76,7 +154,6 @@ describe('parseRecord', () => {
     ['a retry without retryAt', { op: 'retry', id: 1, attempt: 1 }, /retryAt/],
     ['a requeue without attempt', { op: 'requeue', id: 1 }, /attempt/],
     ['a dead without an item', { op: 'dead', id: 1, error: 'x' }, /item/],
-    ['a dead without an error', { op: 'dead', item: { id: 1 } }, /error/],
   ])('rejects %s', (_, record, message) => {
     expect(() => parseRecord(record)).toThrow(TypeError);
     expect(() => parseRecord(record)).toThrow(message);

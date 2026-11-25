@@ -114,26 +114,26 @@ describe('MemoryFileSystem', () => {
       expect(await rejectionCode(handle.read(buffer, 0))).toBe('EBADF');
     });
 
-    test('stat reports a directory or file, with its mode and owner; uid is 1000, or undefined in win32 mode', async () => {
+    test("stat reports a directory or file, with its mode, owner and group; uid is 1000, or undefined in win32 mode, and the group is the user's own", async () => {
       const fs = await fresh();
       expect(fs.uid).toBe(1000);
       expect(new MemoryFileSystem({ platform: 'win32' }).uid).toBeUndefined();
       expect(new MemoryFileSystem({ uid: 7 }).uid).toBe(7);
       await writeFile(fs, file, '');
-      expect(await fs.stat(dir)).toEqual({ isDirectory: true, mode: 0o40700, uid: 1000 });
-      expect(await fs.stat(file)).toEqual({ isDirectory: false, mode: 0o100600, uid: 1000 });
+      expect(await fs.stat(dir)).toEqual({ isDirectory: true, mode: 0o40700, uid: 1000, gid: 1000 });
+      expect(await fs.stat(file)).toEqual({ isDirectory: false, mode: 0o100600, uid: 1000, gid: 1000 });
       expect(await rejectionCode(fs.stat(join(dir, 'missing')))).toBe('ENOENT');
     });
 
     // As node:fs's, whatever the umask
-    test('files are created with mode 0600 and directories with 0700; tests can change both, and the owner', async () => {
+    test('files are created with mode 0600 and directories with 0700; tests can change both, and the owner and group', async () => {
       const fs = await fresh();
       await writeFile(fs, file, '', 'wx');
       await fs.mkdir(join(dir, 'sub'));
       expect(fs.modeOf(file)).toBe(0o600);
       expect(fs.modeOf(join(dir, 'sub'))).toBe(0o700);
-      fs.setAttributes(dir, { mode: 0o777, uid: 5 });
-      expect(await fs.stat(dir)).toEqual({ isDirectory: true, mode: 0o40777, uid: 5 });
+      fs.setAttributes(dir, { mode: 0o2777, uid: 5, gid: 6 });
+      expect(await fs.stat(dir)).toEqual({ isDirectory: true, mode: 0o42777, uid: 5, gid: 6 });
       expect(fs.modeOf(join(dir, 'missing'))).toBeUndefined();
       expect(() => fs.setAttributes(join(dir, 'missing'), { mode: 0 })).toThrow(/ENOENT/);
     });
@@ -159,11 +159,11 @@ describe('MemoryFileSystem', () => {
       fs.seedLink(join(dir, 'link'), join(dir, 'real'), 2000);
       fs.seedLink(join(dir, 'mine'), join(dir, 'real'));
       fs.seedFifo(join(dir, 'fifo'));
-      expect(await fs.stat(join(dir, 'link'))).toEqual({ isDirectory: true, mode: 0o40700, uid: 1000 });
-      expect(await fs.lstat(join(dir, 'link'))).toEqual({ isDirectory: false, isSymbolicLink: true, mode: 0o120777, uid: 2000 });
+      expect(await fs.stat(join(dir, 'link'))).toEqual({ isDirectory: true, mode: 0o40700, uid: 1000, gid: 1000 });
+      expect(await fs.lstat(join(dir, 'link'))).toEqual({ isDirectory: false, isSymbolicLink: true, mode: 0o120777, uid: 2000, gid: 1000 });
       expect((await fs.lstat(join(dir, 'mine'))).uid).toBe(1000);
-      expect(await fs.lstat(join(dir, 'fifo'))).toEqual({ isDirectory: false, isSymbolicLink: false, mode: 0o10600, uid: 1000 });
-      expect(await fs.lstat(join(dir, 'real'))).toEqual({ isDirectory: true, isSymbolicLink: false, mode: 0o40700, uid: 1000 });
+      expect(await fs.lstat(join(dir, 'fifo'))).toEqual({ isDirectory: false, isSymbolicLink: false, mode: 0o10600, uid: 1000, gid: 1000 });
+      expect(await fs.lstat(join(dir, 'real'))).toEqual({ isDirectory: true, isSymbolicLink: false, mode: 0o40700, uid: 1000, gid: 1000 });
       expect(await rejectionCode(fs.lstat(join(dir, 'missing')))).toBe('ENOENT');
       await expect(fs.lstat(join(dir, 'missing'))).rejects.toThrow(/lstat/);
       expect(new MemoryFileSystem({ platform: 'win32' }).uid).toBeUndefined();

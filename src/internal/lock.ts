@@ -26,18 +26,28 @@
 // says, a dead process or one from before a restart, is never live again, and isn't read again.)
 import { randomBytes, randomInt } from 'node:crypto';
 import path from 'node:path';
-import { closeQuietly, errorCode, type FileHandle, type FileSystem } from './fileSystem.js';
+import { closeQuietly, errorCode, ignoreMissing, type FileHandle, type FileReader, type FileSystem } from './fileSystem.js';
 import { LOCK, isLockName, lockName } from './layout.js';
 import { readSmallFile } from './lineReader.js';
+import { wait } from './promises.js';
 
 /** Thrown when another process, or this one, already has the queue directory open */
 export class LockedError extends Error {
   readonly code = 'ELOCKED';
+  /** The process that has the directory open, or is opening it; none when the lock was lost */
+  declare readonly pid?: number;
 
-  /** @param opening - The process is still opening it too, rather than has it open */
-  constructor(readonly directory: string, readonly pid: number, opening = false) {
-    super(opening ? `${directory} is being opened in process ${pid} too` : `${directory} is already open in process ${pid}`);
+  /** Another process has the directory open, or is still opening it too */
+  constructor(directory: string, pid: number, state?: 'open' | 'opening');
+  /** Something kept removing this open's lock */
+  constructor(directory: string, pid: undefined, state: 'lost');
+  constructor(readonly directory: string, pid: number | undefined, state: 'open' | 'opening' | 'lost' = 'open') {
+    super(state === 'open' ? `${directory} is already open in process ${pid}`
+      : state === 'opening' ? `${directory} is being opened in process ${pid} too`
+        : `${directory} couldn't be locked, as its lock file kept being removed`);
     this.name = 'LockedError';
+    if (pid !== undefined)
+      this.pid = pid;
   }
 }
 
@@ -96,8 +106,6 @@ const processHeld: Set<string> = ((globalThis as typeof globalThis & { [HELD_KEY
 /** The tokens of locks this realm released without removing the file, which may still hold them */
 const ABANDONED_KEY = Symbol.for('@mdaemon/persistent-queue/abandoned-locks');
 const processAbandoned: Set<string> = ((globalThis as typeof globalThis & { [ABANDONED_KEY]?: Set<string> })[ABANDONED_KEY] ??= new Set());
-
-const wait = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
 
 /**
  * When this process started, in microseconds on the monotonic clock: the same in every thread and
@@ -167,15 +175,16 @@ interface Claim {
  * thread of it) or another live one, has it. A lock left by a dead process, or holding this
  * process's pid but another start (a restarted container often reuses its pid), is stale.
  */
-export async function acquireLock(fs: FileSystem, directory: string, options: LockOptions = {}): Promise<Lock> {
+export async function acquireLock(fs: Pick<FileSystem, 'open' | 'openRead' | 'readdir' | 'unlink'>, directory: string, options: LockOptions = {}): Promise<Lock> {
   const { pid = process.pid, isAlive = isProcessAlive, sleep = wait, held = processHeld, start = processStart(), abandoned = processAbandoned } = options;
   const own: Own = { pid, start, held, abandoned, isAlive, sleep };
-  let owner = pid;
+  /** The open still checking that this one last backed off from, unless its lock was lost since */
+  let owner: number | undefined;
   let claim: Claim | undefined;
   /** The stale locks seen so far, with their tokens if readable */
   const stale = new Map<string, string | undefined>();
   try {
-    for (let attempt = 0; attempt < ATTEMPTS; attempt++) {
+    for (let attempt = 0, lost = 0; attempt < ATTEMPTS; attempt++) {
       if (attempt > 0)
         await sleep(randomInt(BACKOFF * 2 ** (attempt - 1)));
       if (!claim && attempt > 0) {
@@ -198,11 +207,17 @@ export async function acquireLock(fs: FileSystem, directory: string, options: Lo
         // because this open stalled after creating it. Without it, the next open would have the
         // directory too, so this one writes a lock again, under a new name, and checks again. Read
         // back, not looked for in a listing: Node 20 on Windows lists a file being deleted until
-        // every handle to it is closed, and refuses to open it meanwhile (EPERM, read again).
+        // every handle to it is closed, and refuses to open it meanwhile (EPERM, read again). The
+        // try isn't counted, so on the last one too it looks again, and an error names the open that
+        // removed it, now likely to have the directory. Only so many go uncounted: only something
+        // that deletes lock files could keep removing it.
         const ours = await readContent(fs, claim.file, sleep, 0);
         if (ours === 'gone' || ours?.token !== claim.token) {
           held.delete(claim.token);
           claim = undefined;
+          owner = undefined;
+          if (lost++ < ATTEMPTS)
+            attempt--;
           continue;
         }
         // Only tidying up: each open finds a stale lock stale again, so one it can't remove is left
@@ -227,13 +242,10 @@ export async function acquireLock(fs: FileSystem, directory: string, options: Lo
         await remove(fs, dropped, own).catch(() => undefined);
       }
     }
-    throw new LockedError(directory, owner, true);
+    throw owner === undefined ? new LockedError(directory, undefined, 'lost') : new LockedError(directory, owner, 'opening');
   } catch (error) {
-    if (claim) {
-      if (claim.handle)
-        await closeQuietly(claim.handle);
-      await remove(fs, claim, own).catch(() => undefined);
-    }
+    if (claim)
+      await discard(fs, claim, own);
     throw error;
   }
 }
@@ -258,7 +270,7 @@ function failIfHeld(directory: string, live: Live[]): number | undefined {
  * once, so unreadable ones, each read again for about five seconds, take that in all.
  * @param file - This open's lock, if it has one, which is left out
  */
-async function others(fs: FileSystem, directory: string, file: string | undefined, own: Own, sleep: (ms: number) => Promise<void>, stale: Map<string, string | undefined>): Promise<Live[]> {
+async function others(fs: Pick<FileSystem, 'openRead' | 'readdir'>, directory: string, file: string | undefined, own: Own, sleep: (ms: number) => Promise<void>, stale: Map<string, string | undefined>): Promise<Live[]> {
   const names: string[] = [];
   for (const name of await fs.readdir(directory)) {
     // Stale from its content: its token is known
@@ -306,16 +318,11 @@ function isHeld(content: Content, own: Own): boolean {
   return own.isAlive(content.pid);
 }
 
-function ignoreMissing(error: unknown): void {
-  if (errorCode(error) !== 'ENOENT')
-    throw error;
-}
-
 /**
  * Creates a lock file for this open, under a new token, with 'wx', and writes its content, leaving
  * it open, to be synced once the directory is ours. Removes it again if the write fails.
  */
-async function create(fs: FileSystem, directory: string, own: Own): Promise<Claim> {
+async function create(fs: Pick<FileSystem, 'open' | 'unlink'>, directory: string, own: Own): Promise<Claim> {
   const { pid, start, held } = own;
   const token = randomBytes(16).toString('hex');
   const file = path.join(directory, lockName(token));
@@ -327,8 +334,7 @@ async function create(fs: FileSystem, directory: string, own: Own): Promise<Clai
       await handle.write(Buffer.from(`${pid} ${token} ${start}\n`));
       return { token, file, handle };
     } catch (error) {
-      await closeQuietly(handle);
-      await remove(fs, { token, file }, own).catch(() => undefined);
+      await discard(fs, { token, file, handle }, own);
       throw error;
     }
   } catch (error) {
@@ -360,6 +366,15 @@ function parseContent(bytes: Uint8Array | undefined): Content | undefined {
 }
 
 /**
+ * Whether Windows refused a file for a moment: one being deleted while another process has it
+ * open, or one a program such as a virus scanner has open without sharing it
+ */
+function isBusy(error: unknown): boolean {
+  const code = errorCode(error);
+  return code === 'EPERM' || code === 'EBUSY';
+}
+
+/**
  * The lock's content; undefined if it stays unreadable, because its owner died between creating
  * the file and writing to it, or the write never reached the disk; 'gone' if it was removed.
  * EPERM and EBUSY are read again too: Windows can't open a file being deleted while another
@@ -368,17 +383,16 @@ function parseContent(bytes: Uint8Array | undefined): Content | undefined {
  * @param unreadableRetries - How often unreadable content is read again, 50 ms apart; EPERM and
  * EBUSY are read again for about five seconds whatever it is
  */
-async function readContent(fs: FileSystem, file: string, sleep: (ms: number) => Promise<void>, unreadableRetries: number): Promise<Content | undefined | 'gone'> {
+async function readContent(fs: FileReader, file: string, sleep: (ms: number) => Promise<void>, unreadableRetries: number): Promise<Content | undefined | 'gone'> {
   // Counted apart: a lock not waited on for its content is still read again while Windows refuses it
   for (let unreadable = 0, busy = 0; ;) {
     let bytes: Uint8Array | undefined;
     try {
       bytes = await readSmallFile(fs, file, MAX_CONTENT);
     } catch (error) {
-      const code = errorCode(error);
-      if (code === 'ENOENT')
+      if (errorCode(error) === 'ENOENT')
         return 'gone';
-      if (!(code === 'EPERM' || code === 'EBUSY') || busy++ >= UNREADABLE_RETRIES)
+      if (!isBusy(error) || busy++ >= UNREADABLE_RETRIES)
         throw error;
       await sleep(UNREADABLE_DELAY);
       continue;
@@ -398,15 +412,14 @@ async function readContent(fs: FileSystem, file: string, sleep: (ms: number) => 
  * though it has this process's pid and start; otherwise every open here would take it for one still
  * checking, or having the directory, until the process exits.
  */
-async function remove(fs: FileSystem, claim: Claim, own: Own): Promise<void> {
+async function remove(fs: Pick<FileSystem, 'unlink'>, claim: Claim, own: Own): Promise<void> {
   try {
     for (let retry = 0; ; retry++) {
       try {
         await fs.unlink(claim.file).catch(ignoreMissing);
         return;
       } catch (error) {
-        const code = errorCode(error);
-        if (!(code === 'EPERM' || code === 'EBUSY') || retry >= UNREADABLE_RETRIES)
+        if (!isBusy(error) || retry >= UNREADABLE_RETRIES)
           throw error;
       }
       await own.sleep(UNREADABLE_DELAY);
@@ -419,7 +432,14 @@ async function remove(fs: FileSystem, claim: Claim, own: Own): Promise<void> {
   }
 }
 
-function lock(fs: FileSystem, claim: Claim, own: Own): Lock {
+/** Closes and removes a lock after a failure, which is the error to report: theirs are ignored */
+async function discard(fs: Pick<FileSystem, 'unlink'>, claim: Claim, own: Own): Promise<void> {
+  if (claim.handle)
+    await closeQuietly(claim.handle);
+  await remove(fs, claim, own).catch(() => undefined);
+}
+
+function lock(fs: Pick<FileSystem, 'unlink'>, claim: Claim, own: Own): Lock {
   let releasing: Promise<void> | undefined;
   return {
     release: () => (releasing ??= remove(fs, claim, own)),

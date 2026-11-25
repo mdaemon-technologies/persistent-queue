@@ -34,6 +34,8 @@ export interface FileStat {
   mode: number;
   /** The owner's user id */
   uid: number;
+  /** The owning group's id */
+  gid: number;
 }
 
 /** A FileStat of the path itself, a link included */
@@ -74,10 +76,19 @@ export interface FileSystem {
   syncDir(dir: string): Promise<void>;
 }
 
+/** What reads files: each module asks only for the file operations it uses */
+export type FileReader = Pick<FileSystem, 'openRead'>;
+
 /** The `code` of a Node file system error, or undefined. */
 export function errorCode(error: unknown): string | undefined {
   const code = (error as { code?: unknown } | null)?.code;
   return typeof code === 'string' ? code : undefined;
+}
+
+/** Ignores ENOENT, as from removing a file already gone; rethrows anything else */
+export function ignoreMissing(error: unknown): void {
+  if (errorCode(error) !== 'ENOENT')
+    throw error;
 }
 
 /** Closes a handle after a failure, when its own errors no longer matter. */
@@ -95,8 +106,8 @@ export function notRegularFile(file: string): Error {
 }
 
 /** Mode of the files and directories the queue creates: their owner's only */
-const FILE_MODE = 0o600;
-const DIRECTORY_MODE = 0o700;
+export const FILE_MODE = 0o600;
+export const DIRECTORY_MODE = 0o700;
 
 /**
  * Flags to open a file to read without following a link, nor waiting for a FIFO's writer. Windows
@@ -136,11 +147,11 @@ export function createNodeFileSystem(platform: string = process.platform): FileS
     },
     async stat(file) {
       const stats = await fsp.stat(file);
-      return { isDirectory: stats.isDirectory(), mode: stats.mode, uid: stats.uid };
+      return { isDirectory: stats.isDirectory(), mode: stats.mode, uid: stats.uid, gid: stats.gid };
     },
     async lstat(file) {
       const stats = await fsp.lstat(file);
-      return { isDirectory: stats.isDirectory(), isSymbolicLink: stats.isSymbolicLink(), mode: stats.mode, uid: stats.uid };
+      return { isDirectory: stats.isDirectory(), isSymbolicLink: stats.isSymbolicLink(), mode: stats.mode, uid: stats.uid, gid: stats.gid };
     },
     async realpath(file) {
       // Windows isn't checked, and its native call turns mapped drives into UNC paths and fails on

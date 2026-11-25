@@ -260,6 +260,28 @@ describe('readCheckpoint', () => {
     expect(await readCheckpoint(fs, dir)).toEqual({ generation: 2, snapshot: snapshot(1) });
   });
 
+  // Its one line holds the whole queue, so it can be longer than any record line
+  test('reads a format 1 checkpoint longer than a record line', async () => {
+    const { fs } = setup();
+    const big = (id: number) => ({ id, pad: 'x'.repeat(40 * 1024 * 1024) });
+    const queue = { queue: [big(1), big(2)], inProcess: [], deadLetterQueue: [], itemState: [] };
+    // As 0.1.0 wrote it, with no limit on the line
+    const json = Buffer.from(JSON.stringify({ format: 1, generation: 2, snapshot: queue }));
+    fs.seed(file, Buffer.concat([Buffer.from(`${crc32(json).toString(16).padStart(8, '0')} `), json, Buffer.from('\n')]));
+    expect(fs.contents(file)!.length).toBeGreaterThan(MAX_LINE_BYTES);
+    const read = await readCheckpoint(fs, dir);
+    expect(read?.generation).toBe(2);
+    expect((read?.snapshot as typeof queue).queue.map(item => item.id)).toEqual([1, 2]);
+  }, 60000);
+
+  // A damaged checkpoint, such as one zero-filled: only format 1's header may be longer than a record
+  // line. Anything else was kept, up to the most a string can hold, before it was refused.
+  test.each([['zeros', 0], ['other bytes', 0x61]])('refuses a header line of %s longer than a record line, without keeping it', async (_, fill) => {
+    const { fs } = setup();
+    fs.seed(file, Buffer.concat([Buffer.alloc(MAX_LINE_BYTES + 1, fill), Buffer.from([0x0a])]));
+    await expect(readCheckpoint(fs, dir)).rejects.toThrow(`a record line longer than ${MAX_LINE_BYTES} bytes`);
+  }, 60000);
+
   // A FIFO would hang the read, and a link could point anywhere
   test('throws CorruptionError for a checkpoint that is not a regular file', async () => {
     const { fs } = setup();

@@ -21,7 +21,7 @@ export type JournalRecord =
   | { op: 'retry'; id: ItemID; attempt: number; retryAt: number }
   /** A failed item was queued again at once, after `attempt` failed attempts */
   | { op: 'requeue'; id: ItemID; attempt: number }
-  /** An item failed for good and went to the dead letter queue */
+  /** An item failed for good and went to the dead letter queue; `error` is the start of its error's message (any value, or none, in 0.1.0's) */
   | { op: 'dead'; item: Item; error: string }
   /** An in-process item was released without being queued again */
   | { op: 'release'; id: ItemID }
@@ -68,26 +68,49 @@ function messageOf(error: Error): string {
 export const isItemID = (id: unknown): id is ItemID =>
   (typeof id === 'string' && id.length > 0) || (typeof id === 'number' && Number.isFinite(id));
 
-const isObject = (value: unknown): value is Fields =>
-  typeof value === 'object' && value !== null && !Array.isArray(value);
+/** An object or an array: what JSON nests */
+const isNested = (value: unknown): value is object => typeof value === 'object' && value !== null;
+
+/** An object, not an array: a JSON object */
+export const isObject = (value: unknown): value is Fields => isNested(value) && !Array.isArray(value);
+
+/** A safe integer of 0 or more: a count, a generation, an id of a user or group */
+export const isCount = (value: unknown): value is number => Number.isSafeInteger(value) && (value as number) >= 0;
+
+/** A finite number: a time, in ms since the epoch */
+export const isTime = (value: unknown): value is number => Number.isFinite(value);
 
 /** A plain object with a valid id */
 export const isItem = (value: unknown): value is Item => isObject(value) && isItemID(value.id);
 
 /**
- * Whether a value nests at most `max` levels deep, an object or array being one level. Iterative, so
- * a value nested too deeply for the stack is measured too.
+ * Whether a value JSON.parse returned nests at most `max` levels deep, an object or array being one
+ * level. Iterative, so a value nested too deeply for the stack is measured too. Only the objects
+ * and arrays still to see are kept, and an array's values aren't copied: a wide item of plain values
+ * needs no more memory than it has.
  */
 export function nestsWithin(value: unknown, max: number): boolean {
-  const pending: [unknown, number][] = [[value, 1]];
+  if (!isNested(value))
+    return true;
+  const pending: [object, number][] = [[value, 1]];
   for (let next = pending.pop(); next; next = pending.pop()) {
     const [current, depth] = next;
-    if (typeof current !== 'object' || current === null)
-      continue;
     if (depth > max)
       return false;
-    for (const child of Object.values(current))
-      pending.push([child, depth + 1]);
+    // JSON.parse makes no sparse arrays, so each index is a value
+    if (Array.isArray(current)) {
+      for (let index = 0; index < current.length; index++) {
+        const child: unknown = current[index];
+        if (isNested(child))
+          pending.push([child, depth + 1]);
+      }
+    } else {
+      for (const key of Object.keys(current)) {
+        const child: unknown = (current as Record<string, unknown>)[key];
+        if (isNested(child))
+          pending.push([child, depth + 1]);
+      }
+    }
   }
   return true;
 }
@@ -105,9 +128,9 @@ const check = (ok: boolean, op: string, field: string): void => {
 const checkId = (record: Fields, op: string) => check(isItemID(record.id), op, 'id');
 const checkItem = (record: Fields, op: string) => check(isStoredItem(record.item), op, 'item');
 const checkTime = (record: Fields, op: string, field: string) =>
-  check(typeof record[field] === 'number' && Number.isFinite(record[field]), op, field);
+  check(isTime(record[field]), op, field);
 const checkAttempt = (record: Fields, op: string) =>
-  check(Number.isSafeInteger(record.attempt) && (record.attempt as number) >= 1, op, 'attempt');
+  check(isCount(record.attempt) && record.attempt >= 1, op, 'attempt');
 
 /** The checks for each op's fields */
 const CHECKS: Record<JournalRecord['op'], (record: Fields, op: string) => void> = {
@@ -118,7 +141,8 @@ const CHECKS: Record<JournalRecord['op'], (record: Fields, op: string) => void> 
   delete: checkId,
   retry: (record, op) => { checkId(record, op); checkAttempt(record, op); checkTime(record, op, 'retryAt'); },
   requeue: (record, op) => { checkId(record, op); checkAttempt(record, op); },
-  dead: (record, op) => { checkItem(record, op); check(typeof record.error === 'string', op, 'error'); },
+  // Its error isn't checked: nothing reads it back, and 0.1.0 wrote the error's message as it was
+  dead: checkItem,
   release: checkId,
   clear: () => undefined,
   clearDead: () => undefined,
@@ -138,6 +162,9 @@ export function parseRecord(value: unknown): JournalRecord {
   return value as JournalRecord;
 }
 
+/** A 'processing' event's items as a list: ProcessQueue passes one item for a take, a list for a batch */
+export const asList = <T>(taken: T | T[]): T[] => (Array.isArray(taken) ? taken : [taken]);
+
 /**
  * Turns a queue's events into records, written as each event fires. Register it before any other
  * listener, so a listener's re-entrant change is recorded after the event that led to it.
@@ -156,7 +183,7 @@ export function recordEvents<T extends Item>(queue: ProcessQueue<T>, write: (rec
     // Several records for a large batch, so none is longer than a journal line may be
     let ids: ItemID[] = [];
     let bytes = 0;
-    for (const { id } of Array.isArray(taken) ? taken : [taken]) {
+    for (const { id } of asList(taken)) {
       const size = Buffer.byteLength(JSON.stringify(id)) + 1;
       if (ids.length > 0 && bytes + size > TAKE_BYTES) {
         write({ op: 'take', ids });

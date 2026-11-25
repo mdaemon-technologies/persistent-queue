@@ -1,4 +1,4 @@
-import { type FileSystem } from './fileSystem.js';
+import { type FileReader, type FileSystem } from './fileSystem.js';
 import { type Decoded } from './lineReader.js';
 /**
  * Reads a journal's records, a chunk at a time. A torn write at the end is left out, and
@@ -7,7 +7,9 @@ import { type Decoded } from './lineReader.js';
  * else, a line longer than MAX_LINE_BYTES included, throws CorruptionError, and so does a journal
  * that isn't a regular file.
  */
-export declare function readJournal(fs: FileSystem, file: string): Promise<Decoded>;
+export declare function readJournal(fs: FileReader, file: string): Promise<Decoded>;
+/** What the writer does with the file system: create journal files, and make their names durable */
+type JournalFiles = Pick<FileSystem, 'open' | 'syncDir'>;
 /**
  * Appends records to a journal with group commit: the records appended while a flush is running,
  * or in the same tick, share one write and one datasync, up to MAX_BATCH_BYTES of them. Any
@@ -34,7 +36,7 @@ export declare class JournalWriter {
      * changes in order). A journal is always new: if anything exists at `file`, a link included,
      * this fails with EEXIST and leaves it alone.
      */
-    static open(fs: FileSystem, file: string): Promise<JournalWriter>;
+    static open(fs: JournalFiles, file: string): Promise<JournalWriter>;
     /** The error that stopped the writer, if one did */
     get failure(): unknown;
     /** The size of the newest journal file, counting records not yet written */
@@ -69,6 +71,8 @@ export declare class JournalWriter {
     /** Writes what is pending, then closes the file. Rejects with the failure that stopped the writer, if one did. */
     close(): Promise<void>;
     private shutdown;
+    /** A promise, already handled, rejected with `error`: by default, the failure that stopped the writer */
+    private rejection;
     private refusal;
     private schedule;
     private run;
@@ -84,3 +88,4 @@ export declare class JournalWriter {
      */
     private fail;
 }
+export {};

@@ -15,6 +15,34 @@ export interface PersistentQueueOptions<T extends Item> extends Omit<ProcessQueu
     paused?: boolean;
     /** Called when an event handler throws, with the event's name; console.error by default */
     onListenerError?: (error: unknown, event: keyof PersistentQueueEvents<T>) => void;
+    /**
+     * Exceptions to the checks `open` makes on Linux and macOS of who could change the queue's
+     * directory or its path (EINSECURE), for containers and volumes whose owners and modes they
+     * refuse. Each lets more users change the queue: give only those your setup needs.
+     */
+    trust?: DirectoryTrust;
+}
+/** The exceptions to `open`'s directory checks that `trust` gives */
+export interface DirectoryTrust {
+    /**
+     * Users whose directories, files and links count as root's do: the queue's directory and those
+     * along its path may be theirs. For a tree another user owns (a volume mounted into a container
+     * that runs as root, a deploy user's), or 65534, as a user namespace (Flatpak, rootless Podman,
+     * LXC) shows the owners it doesn't map.
+     */
+    owners?: readonly number[];
+    /**
+     * Groups whose members may write the queue's directory, and link in those along its path the
+     * group can write. For a Kubernetes fsGroup: with its default policy, each mount makes the
+     * volume's directories writable by the group (mode 2770).
+     */
+    groups?: readonly number[];
+    /**
+     * Accepts directories other users can write, as the queue's directory and along its path. For a
+     * Kubernetes emptyDir, which every user can write (mode 0777, with no sticky bit), in a container
+     * whose users you trust. Directories other users own are still refused, unless in `owners`.
+     */
+    everyone?: boolean;
 }
 /** An item taken with take() or takeMany() */
 export interface Lease<T extends Item> {
@@ -38,7 +66,21 @@ export type PersistentQueueEvents<T extends Item> = ProcessQueueEvents<T> & {
     fatal: (error: unknown) => void;
     /** An automatic compaction failed; the queue goes on, and tries again later */
     compactionError: (error: unknown) => void;
+    /**
+     * Emitted once, just after open resolves, if the newest journal ended in a torn write, which open
+     * left out: a crash cut the last write short. Attach the handler as soon as open resolves.
+     */
+    tornWrite: (torn: TornWrite) => void;
 };
+/** The torn end of a journal that open left out */
+export interface TornWrite {
+    /** The journal's path */
+    file: string;
+    /** Where in it the torn end began */
+    offset: number;
+    /** How many bytes were left out */
+    bytes: number;
+}
 /** True if T is a union of more than one type */
 type IsUnion<U, All = U> = U extends unknown ? ([All] extends [U] ? false : true) : never;
 /**
@@ -51,22 +93,15 @@ export type PersistentQueueListener<T extends Item, E extends keyof PersistentQu
  * the call that made it resolves, and which recovers from that journal after a crash.
  */
 export declare class PersistentQueue<T extends Item> {
-    private readonly fs;
     private readonly options;
     private readonly queue;
     private readonly journal;
-    private generation;
     private readonly limits;
     private readonly lock;
-    private readonly thresholds;
     private state;
     private closing?;
-    /** The compaction running now; callers share it */
-    private compacting?;
-    private compactionScheduled;
-    private compactionBackoff;
-    /** Tries an automatic compaction again, after one failed; none starts meanwhile */
-    private compactionRetry?;
+    /** Compacts, and owns the generations of the checkpoint and journal files */
+    private readonly compactor;
     /** The disk failure that stopped the queue, if one did */
     private failure?;
     /**
@@ -77,11 +112,8 @@ export declare class PersistentQueue<T extends Item> {
     /** Checks for runs past processingTimeout */
     private timer?;
     private recording;
-    /**
-     * The user's handlers of each event, on() ones and once() ones. Each registration has a token, so
-     * a handler removed and added again during an emit counts as a new one, as in ProcessQueue.
-     */
-    private readonly registry;
+    /** The user's handlers of each event */
+    private readonly events;
     /** Set while close() clears up, so no user handler sees it */
     private silenced;
     /** The current lease of each taken item; one that is gone, or replaced, is stale */
@@ -92,12 +124,16 @@ export declare class PersistentQueue<T extends Item> {
     private quietEvent?;
     /** Counts pause() calls, so a release can tell that a listener paused the queue meanwhile */
     private pauses;
+    /** The 'empty' and 'drain' hidden while an eviction ran, emitted after it if still so */
+    private readonly hiddenWhileEvicting;
     /** Set while a release holds the queue paused, with the pause() count then */
     private hold?;
     /** Counts clear() calls, so a take can tell that a listener cleared what it took */
     private clears;
     /** The clear() count when each item was last taken: a take leases only what no clear has released since */
     private readonly takenAt;
+    /** The current worker run of each item, until it times out: a run that timed out before it started doesn't start */
+    private readonly currentRuns;
     /** User worker runs, including the time each waits for its take to reach the disk */
     private readonly running;
     /** Expired ids whose delete record was written early, before an 'expired' listener's put of the id; their own is skipped */
@@ -112,8 +148,6 @@ export declare class PersistentQueue<T extends Item> {
      * starts unless `paused` is set.
      */
     static open<T extends Item>(options: PersistentQueueOptions<T>): Promise<PersistentQueue<T>>;
-    /** Recovers the snapshot the directory holds, and the highest generation in it (-1 for none) */
-    private static load;
     /**
      * Records every change from now on, re-queues timed-out items, then starts processing unless
      * opened paused. These listeners come before any user listener.
@@ -168,6 +202,12 @@ export declare class PersistentQueue<T extends Item> {
     /** Whether no clear() has released the item since it was taken */
     private stillTaken;
     private lease;
+    /**
+     * Ends a lease, if it is the item's current one
+     * @returns False if it is stale
+     * @throws Unless the queue is open, or closing with workers still running
+     */
+    private endLease;
     /** Copies of the queued items, in processing order */
     getQueue(): T[];
     /** Copies of the items being processed */
@@ -178,7 +218,7 @@ export declare class PersistentQueue<T extends Item> {
     resume(): void;
     /**
      * Registers a handler for an event: ProcessQueue's (typed as its ProcessQueueEvents), or
-     * 'fatal' or 'compactionError'. Registering a handler again changes nothing; on() and once()
+     * 'fatal', 'compactionError' or 'tornWrite'. Registering a handler again changes nothing; on() and once()
      * registrations are separate, as in ProcessQueue.
      */
     on<E extends keyof PersistentQueueEvents<T>>(event: E, handler: PersistentQueueListener<T, E>): void;
@@ -187,11 +227,7 @@ export declare class PersistentQueue<T extends Item> {
     /** Removes a handler registered with on() or once(), or both */
     off<E extends keyof PersistentQueueEvents<T>>(event: E, handler: PersistentQueueListener<T, E>): void;
     private listen;
-    /**
-     * Calls an event's handlers as ProcessQueue's own event bus does: the on() handlers, then the
-     * once() ones; a handler added during the emit is first called on the next one, and one removed
-     * during it isn't called. Each handler's error goes to onListenerError, and the others still run.
-     */
+    /** Calls an event's handlers, unless it is one the user's handlers don't see */
     private deliver;
     /**
      * What a release hides from the user's handlers: its item's done, and the moment ProcessQueue
@@ -199,7 +235,6 @@ export declare class PersistentQueue<T extends Item> {
      * too, before the new item is in.
      */
     private hidden;
-    private call;
     /**
      * Pauses or resumes the queue for the wrapper's own purposes: the event it emits first is hidden
      * from the user's handlers. Only that one: resume() goes on to start workers, whose listeners may
@@ -214,20 +249,13 @@ export declare class PersistentQueue<T extends Item> {
      * write rejects but isn't fatal; a failed journal is, as always.
      */
     compact(): Promise<void>;
-    private compaction;
-    private compactNow;
-    /** Starts a compaction soon, outside ProcessQueue's event, if the journal has grown enough */
-    private scheduleCompaction;
-    /**
-     * Compacts, unless the queue stopped. One that fails is tried again on a timer, after a second,
-     * then after waits that double, up to a minute; the old journals hold everything meanwhile.
-     */
-    private autoCompact;
     /**
      * Resolves when nothing is queued, in process or awaiting a retry. Rejects if the queue fails
      * or closes first, since a stopped queue may never become idle.
      */
     onIdle(): Promise<void>;
+    /** Runs what would start work or wait for it, or rejects as checkOpen(false) throws */
+    private unlessClosed;
     private idle;
     /** Rejects every pending onIdle() wait */
     private end;
@@ -247,7 +275,7 @@ export declare class PersistentQueue<T extends Item> {
     private durable;
     /**
      * The wrapped worker: the user's runs only once the take is on disk, with a copy of the item, and
-     * not at all if a clear() took the item away meanwhile. What it throws that isn't an Error becomes
+     * not at all if a clear() took the item away meanwhile, or it timed out. What it throws that isn't an Error becomes
      * one here, as ProcessQueue would make it with Error(String(value)): String can throw, and
      * ProcessQueue would then leave the item in process for good.
      */
@@ -266,6 +294,7 @@ export declare class PersistentQueue<T extends Item> {
      * @throws {Error} If the queue is full with 'reject', or the comparator throws
      */
     private addStored;
+    private admitAndQueue;
     /**
      * Queues a checked item, handing its JSON to the put record that queueing it writes. The record
      * is written in ProcessQueue's 'added', before any user listener can change the item, and the
@@ -282,8 +311,6 @@ export declare class PersistentQueue<T extends Item> {
      * the error, 'fatal' is emitted once, and the queue closes.
      */
     private fail;
-    /** Deletes the journals before the current generation, and a leftover checkpoint temp file */
-    private deleteOldFiles;
     /**
      * Throws unless the queue is open, or close() is still waiting for running workers: they, and
      * other callers meanwhile, may still use it, as a worker adding a follow-up job does.

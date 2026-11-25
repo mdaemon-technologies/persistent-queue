@@ -1,6 +1,6 @@
 import { join, resolve } from 'node:path';
 import { MemoryFileSystem, fsError } from '../testing/memoryFileSystem';
-import { CHECKPOINT, CHECKPOINT_TEMP, LOCK, checkLinks, checkNotForeign, ensureDirectory, isLockName, journalName, listJournals, lockName, newestGeneration } from './layout';
+import { CHECKPOINT, CHECKPOINT_TEMP, LOCK, checkLinks, checkNotForeign, ensureDirectory, isLockName, journalName, journalPath, listJournals, lockName, newestGeneration } from './layout';
 
 const root = resolve('/data');
 
@@ -9,6 +9,10 @@ describe('file names', () => {
     expect([CHECKPOINT, CHECKPOINT_TEMP, LOCK]).toEqual(['checkpoint', 'checkpoint.tmp', 'lock']);
     expect(journalName(0)).toBe('journal.0.log');
     expect(journalName(12)).toBe('journal.12.log');
+  });
+
+  test("a journal's path is its name in the queue's directory", () => {
+    expect(journalPath(root, 3)).toBe(join(root, 'journal.3.log'));
   });
 
   // Each open has a lock file of its own, named by its token; 0.1.0's is LOCK
@@ -46,10 +50,10 @@ describe('checkNotForeign', () => {
     expect(refusal(['notes.txt', 'journal.3.log'])).toBeUndefined();
   });
 
-  // A crash in the first open leaves the first two; file browsers and mkfs the rest
+  // A crash in the first open leaves the first two; file browsers, mkfs and git the rest
   test('accepts a new directory holding only names a new queue may find', () => {
     expect(refusal([])).toBeUndefined();
-    expect(refusal([LOCK, CHECKPOINT_TEMP, '.DS_Store', 'Thumbs.db', 'desktop.ini', 'lost+found'])).toBeUndefined();
+    expect(refusal([LOCK, CHECKPOINT_TEMP, '.DS_Store', 'Thumbs.db', 'desktop.ini', 'lost+found', '.gitkeep', '.keep', '.gitignore'])).toBeUndefined();
     // Every open's lock: its own, and those that crashed or were contending with it
     expect(refusal([lockName('ab'.repeat(16)), lockName('cd'.repeat(16))])).toBeUndefined();
   });
@@ -229,6 +233,18 @@ describe('checkLinks', () => {
     const fs = linked(2000, 0o755);
     fs.setAttributes(shared, { uid: 2000 });
     await expect(checkLinks(fs, join(shared, 'q'))).rejects.toMatchObject({ code: 'EINSECURE', path: join(shared, 'q') });
+  });
+
+  // A directory's owner can rename any entry in it and put a link in its place, sticky bit or not
+  test.each([
+    ['only its owner can write', 0o755],
+    ['its group can write', 0o775],
+    ['every user can write, with the sticky bit', 0o1777],
+  ])("refuses a path through a directory another user owns that %s", async (_, mode) => {
+    const fs = new MemoryFileSystem();
+    fs.seed(join(root, 'theirs', 'q'));
+    fs.setAttributes(join(root, 'theirs'), { uid: 2000, mode });
+    await expect(checkLinks(fs, join(root, 'theirs', 'q'), { mustExist: true })).rejects.toMatchObject({ code: 'EINSECURE', path: join(root, 'theirs', 'q') });
   });
 
   // umask 002 makes home directories 0775, writable by the user's own group

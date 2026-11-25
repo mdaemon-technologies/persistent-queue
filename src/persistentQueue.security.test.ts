@@ -4,7 +4,7 @@ import { join, resolve } from 'node:path';
 import { writeCheckpoint } from './internal/checkpoint';
 import { encodeRecord } from './internal/codec';
 import { crc32 } from './internal/crc32';
-import { MAX_ITEM_BYTES } from './internal/format';
+import { MAX_ITEM_BYTES, MAX_LINE_BYTES } from './internal/format';
 import { lockName } from './internal/layout';
 import { MemoryFileSystem } from './testing/memoryFileSystem';
 import { QUEUE_DIR, listing, openQueue, type Job } from './testHelpers';
@@ -110,7 +110,7 @@ describe('PersistentQueue, from the security review', () => {
     test('a format 1 checkpoint holding an item too long for a record line is damage, and left as it was', async () => {
       const fs = new MemoryFileSystem();
       fs.seed(QUEUE_DIR);
-      const content = rawRecord({ format: 1, generation: 0, snapshot: { ...EMPTY, queue: [{ id: 1, text: 'x'.repeat(MAX_ITEM_BYTES) }] } });
+      const content = rawRecord({ format: 1, generation: 0, snapshot: { ...EMPTY, queue: [{ id: 1, text: 'x'.repeat(MAX_LINE_BYTES - 40) }] } });
       fs.seed(join(QUEUE_DIR, 'checkpoint'), content);
       await expect(openQueue(fs)).rejects.toMatchObject({ code: 'ECORRUPT' });
       expect(await fs.readdir(QUEUE_DIR)).toEqual(['checkpoint']);
@@ -118,6 +118,35 @@ describe('PersistentQueue, from the security review', () => {
     // Encodes and decodes 64 MiB: about 2 seconds, and more on a busy machine
     }, 30000);
   });
+
+  // Over add's 64 MiB, but as a put record within a line, a 0.1.0 journal's item opened while its
+  // checkpoint's was refused: a 0.1.0 queue opened only if it had crashed rather than closed
+  test('opens a format 1 checkpoint holding an item over 64 MiB whose put record fits in a line', async () => {
+    const fs = new MemoryFileSystem();
+    fs.seed(QUEUE_DIR);
+    const item = { id: 1, text: 'x'.repeat(MAX_ITEM_BYTES) };
+    fs.seed(join(QUEUE_DIR, 'checkpoint'), rawRecord({ format: 1, generation: 0, snapshot: { ...EMPTY, queue: [item] } }));
+    const queue = await openQueue(fs, { paused: true });
+    expect(queue.getQueue()[0]).toEqual(item);
+    await queue.close();
+    const after = await openQueue(fs, { paused: true });
+    expect(after.size()).toBe(1);
+    await after.close();
+  // Encodes and decodes 64 MiB several times
+  }, 60000);
+
+  // A put record carries `at` too: one that fit only without it was let in, and the item's next put
+  // (a release, a timeout) or dead record couldn't be written, failing the queue on every run
+  test('a format 1 checkpoint holding an item whose put record, with its time, is too long for a line is damage', async () => {
+    const fs = new MemoryFileSystem();
+    fs.seed(QUEUE_DIR);
+    const item = { id: 1, text: 'x'.repeat(MAX_LINE_BYTES - 60) };
+    fs.seed(join(QUEUE_DIR, 'checkpoint'), rawRecord({ format: 1, generation: 0, snapshot: { ...EMPTY, queue: [item] } }));
+    // Only the outcome: a failure message showing the queue, and its 65 MiB item, runs out of memory
+    const outcome = await openQueue(fs, { paused: true }).then(queue => queue.close().then(() => 'opened'), (error: { code?: string }) => error.code);
+    expect(outcome).toBe('ECORRUPT');
+    expect(await fs.readdir(QUEUE_DIR)).toEqual(['checkpoint']);
+  }, 60000);
 
   describe('large directories and queues', () => {
     // newestGeneration's own test has 200,000 (Math.max(...generations) overflowed the stack)
@@ -165,6 +194,23 @@ describe('PersistentQueue, from the security review', () => {
       await (await openQueue(fs)).close();
     });
 
+    // This user writes root's directory only through write permission others have too, so only one
+    // that trust lets through is accepted; a plain one would fail later, writing a lock, with EACCES
+    test('open accepts a directory root owns only when trust accepts the write permission that lets this user in', async () => {
+      const fs = new MemoryFileSystem();
+      fs.seed(QUEUE_DIR);
+      fs.setAttributes(QUEUE_DIR, { uid: 0, mode: 0o755 });
+      const refusal = await openQueue(fs).catch((caught: unknown) => caught) as Error;
+      expect(refusal).toMatchObject({ code: 'EINSECURE', path: QUEUE_DIR });
+      expect(refusal.message).toMatch(/owned by user 0/);
+      fs.setAttributes(QUEUE_DIR, { mode: 0o2770, gid: 2000 });
+      await expect(openQueue(fs)).rejects.toMatchObject({ code: 'EINSECURE' });
+      await (await openQueue(fs, { trust: { groups: [2000] } })).close();
+      fs.setAttributes(QUEUE_DIR, { mode: 0o777 });
+      await expect(openQueue(fs, { trust: { groups: [2000] } })).rejects.toMatchObject({ code: 'EINSECURE' });
+      await (await openQueue(fs, { trust: { everyone: true } })).close();
+    });
+
     // Windows has ACLs, not an owner and mode bits; a directory inherits its parent's ACL
     test('open makes no ownership or mode check on Windows', async () => {
       const fs = new MemoryFileSystem({ platform: 'win32' });
@@ -198,6 +244,116 @@ describe('PersistentQueue, from the security review', () => {
 
       fs.setAttributes(elsewhere, { mode: 0o777 });
       await expect(openQueue(fs, { directory: link })).rejects.toMatchObject({ code: 'EINSECURE', path: resolve(elsewhere) });
+    });
+
+    // The exceptions a container or volume may need, each named by the user, and nothing more
+    describe('trust', () => {
+      const data = resolve(QUEUE_DIR, '..');
+
+      test('each EINSECURE refusal points to the trust option', async () => {
+        const fs = new MemoryFileSystem();
+        fs.seed(data);
+        fs.setAttributes(data, { uid: 2000, mode: 0o755 });
+        const onPath = await openQueue(fs).catch((caught: unknown) => caught) as Error;
+        fs.setAttributes(data, { uid: 1000 });
+        fs.setAttributes(QUEUE_DIR, { uid: 2000 });
+        const owner = await openQueue(fs).catch((caught: unknown) => caught) as Error;
+        fs.setAttributes(QUEUE_DIR, { uid: 1000, mode: 0o770 });
+        const mode = await openQueue(fs).catch((caught: unknown) => caught) as Error;
+        for (const error of [onPath, owner, mode]) {
+          expect(error).toMatchObject({ code: 'EINSECURE' });
+          expect(error.message).toMatch(/the trust option/);
+        }
+      });
+
+      // docker run -v $PWD/data:/data, as root; a service user's queue in a deploy user's tree
+      test("trust.owners accepts a path through, or a directory, a listed user owns", async () => {
+        const fs = new MemoryFileSystem({ uid: 0 });
+        fs.seed(data);
+        fs.setAttributes(data, { uid: 1000, mode: 0o755 });
+        await expect(openQueue(fs)).rejects.toMatchObject({ code: 'EINSECURE', path: QUEUE_DIR });
+        await expect(openQueue(fs, { trust: { owners: [2000] } })).rejects.toMatchObject({ code: 'EINSECURE' });
+        await (await openQueue(fs, { trust: { owners: [1000] } })).close();
+        fs.setAttributes(QUEUE_DIR, { uid: 1000 });
+        await expect(openQueue(fs)).rejects.toMatchObject({ code: 'EINSECURE' });
+        await (await openQueue(fs, { trust: { owners: [1000] } })).close();
+      });
+
+      // A user namespace shows the owners it doesn't map as 65534: host root's /home, in Flatpak
+      test("trust.owners accepts a path through directories shown as 65534's, as a user namespace shows them", async () => {
+        const fs = new MemoryFileSystem();
+        fs.seed(data);
+        fs.setAttributes(data, { uid: 65534, mode: 0o755 });
+        await expect(openQueue(fs)).rejects.toMatchObject({ code: 'EINSECURE' });
+        await (await openQueue(fs, { trust: { owners: [65534] } })).close();
+      });
+
+      // Kubernetes' fsGroup, with its default policy, makes a volume's directories 2770 on each mount
+      test('trust.groups accepts a directory a listed group can write', async () => {
+        const fs = new MemoryFileSystem();
+        fs.seed(QUEUE_DIR);
+        fs.setAttributes(QUEUE_DIR, { mode: 0o2770, gid: 2000 });
+        await expect(openQueue(fs)).rejects.toMatchObject({ code: 'EINSECURE', path: QUEUE_DIR });
+        await expect(openQueue(fs, { trust: { groups: [3000] } })).rejects.toMatchObject({ code: 'EINSECURE' });
+        await (await openQueue(fs, { trust: { groups: [2000] } })).close();
+        // Not the write permission of everyone else
+        fs.setAttributes(QUEUE_DIR, { mode: 0o2772 });
+        await expect(openQueue(fs, { trust: { groups: [2000] } })).rejects.toMatchObject({ code: 'EINSECURE' });
+      });
+
+      test("trust.groups accepts another user's link in a directory a listed group can write", async () => {
+        const fs = new MemoryFileSystem();
+        const shared = resolve('/shared');
+        fs.seed(QUEUE_DIR);
+        fs.seed(shared);
+        fs.setAttributes(shared, { uid: 0, mode: 0o2775, gid: 2000 });
+        fs.seedLink(join(shared, 'q'), QUEUE_DIR, 2001);
+        await expect(openQueue(fs, { directory: join(shared, 'q') })).rejects.toMatchObject({ code: 'EINSECURE', path: join(shared, 'q') });
+        await expect(openQueue(fs, { directory: join(shared, 'q'), trust: { groups: [3000] } })).rejects.toMatchObject({ code: 'EINSECURE' });
+        await (await openQueue(fs, { directory: join(shared, 'q'), trust: { groups: [2000] } })).close();
+      });
+
+      // A Kubernetes emptyDir is 0777, with no sticky bit
+      test('trust.everyone accepts directories every user can write, on the path and as the queue directory', async () => {
+        const fs = new MemoryFileSystem();
+        fs.seed(data);
+        fs.setAttributes(data, { uid: 0, mode: 0o777 });
+        await expect(openQueue(fs)).rejects.toMatchObject({ code: 'EINSECURE', path: QUEUE_DIR });
+        await (await openQueue(fs, { trust: { everyone: true } })).close();
+        // The emptyDir itself, which root owns, as the queue's directory
+        const cache = resolve('/cache');
+        fs.seed(cache);
+        fs.setAttributes(cache, { uid: 0, mode: 0o777 });
+        await expect(openQueue(fs, { directory: cache })).rejects.toMatchObject({ code: 'EINSECURE', path: cache });
+        await (await openQueue(fs, { directory: cache, trust: { everyone: true } })).close();
+        // Still not a directory another user owns
+        fs.setAttributes(data, { uid: 2000 });
+        await expect(openQueue(fs, { trust: { everyone: true } })).rejects.toMatchObject({ code: 'EINSECURE' });
+        fs.setAttributes(cache, { uid: 2000 });
+        await expect(openQueue(fs, { directory: cache, trust: { everyone: true } })).rejects.toMatchObject({ code: 'EINSECURE', path: cache });
+      });
+
+      test("trust.everyone accepts another user's link in a directory others can write", async () => {
+        const fs = new MemoryFileSystem();
+        const shared = resolve('/shared');
+        fs.seed(QUEUE_DIR);
+        fs.seed(shared);
+        fs.setAttributes(shared, { uid: 0, mode: 0o777 });
+        fs.seedLink(join(shared, 'q'), QUEUE_DIR, 2001);
+        await expect(openQueue(fs, { directory: join(shared, 'q') })).rejects.toMatchObject({ code: 'EINSECURE' });
+        await (await openQueue(fs, { directory: join(shared, 'q'), trust: { everyone: true } })).close();
+      });
+
+      test("trust.owners accepts a listed user's link in a directory every user can write", async () => {
+        const fs = new MemoryFileSystem();
+        const tmp = resolve('/tmp');
+        fs.seed(QUEUE_DIR);
+        fs.seed(tmp);
+        fs.setAttributes(tmp, { uid: 0, mode: 0o1777 });
+        fs.seedLink(join(tmp, 'q'), QUEUE_DIR, 2000);
+        await expect(openQueue(fs, { directory: join(tmp, 'q') })).rejects.toMatchObject({ code: 'EINSECURE', path: join(tmp, 'q') });
+        await (await openQueue(fs, { directory: join(tmp, 'q'), trust: { owners: [2000] } })).close();
+      });
     });
 
     test('a link planted as checkpoint.tmp is replaced, and what it points to is left alone', async () => {
@@ -252,9 +408,10 @@ describe('PersistentQueue, from the security review', () => {
     });
 
     // Finder and Explorer leave these in any folder they show; the queue never touches them
-    test('open ignores .DS_Store, Thumbs.db and desktop.ini in a new directory', async () => {
+    // And git users keep a directory, empty but for one of the last three, in a repository
+    test('open ignores .DS_Store, Thumbs.db, desktop.ini, .gitkeep, .keep and .gitignore in a new directory', async () => {
       const fs = new MemoryFileSystem();
-      for (const name of ['.DS_Store', 'Thumbs.db', 'desktop.ini'])
+      for (const name of ['.DS_Store', 'Thumbs.db', 'desktop.ini', '.gitkeep', '.keep', '.gitignore'])
         fs.seed(join(QUEUE_DIR, name), 'x');
       await (await openQueue(fs)).close();
     });

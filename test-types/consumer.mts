@@ -1,6 +1,6 @@
 // An ES module consumer. It imports the package by name, so TypeScript resolves the
 // declarations through package.json's "exports" (self-reference), as a consumer's would.
-import PersistentQueueClass, { FORMAT_VERSION, PersistentQueue, type Lease, type PersistentQueueEvents, type PersistentQueueOptions } from '@mdaemon/persistent-queue';
+import PersistentQueueClass, { FORMAT_VERSION, PersistentQueue, type DirectoryTrust, type Lease, type PersistentQueueEvents, type PersistentQueueOptions, type TornWrite } from '@mdaemon/persistent-queue';
 
 // The default export and the named one are the same class
 const same: typeof PersistentQueue = PersistentQueueClass;
@@ -16,6 +16,7 @@ const options: PersistentQueueOptions<Job> = {
   maxRetries: 3,
   retryDelay: attempt => attempt * 1000,
   processingTimeout: 30000,
+  trust: { owners: [1000, 65534], groups: [2000], everyone: false },
 };
 
 async function use(): Promise<void> {
@@ -33,6 +34,10 @@ async function use(): Promise<void> {
   queue.once('drain', () => undefined);
   queue.on('fatal', error => error);
   queue.on('compactionError', error => error);
+  queue.on('tornWrite', torn => `${torn.file} ${torn.offset + torn.bytes}`);
+  const torn: TornWrite = { file: 'journal.0.log', offset: 0, bytes: 1 };
+  const trust: DirectoryTrust = { owners: [0] };
+  void [torn, trust];
   const handler: PersistentQueueEvents<Job>['processing'] = () => undefined;
   queue.off('processing', handler);
   queue.pause();
@@ -66,6 +71,12 @@ async function use(): Promise<void> {
   await PersistentQueueClass.open<Job>({ directory: './jobs' });
   // @ts-expect-error so is the directory
   await PersistentQueueClass.open<Job>({ worker: () => undefined });
+  // @ts-expect-error trusted owners are user ids
+  await PersistentQueueClass.open<Job>({ directory: './jobs', trust: { owners: ['root'] } });
+  // @ts-expect-error trust.everyone is a boolean
+  await PersistentQueueClass.open<Job>({ directory: './jobs', trust: { everyone: 'yes' } });
+  // @ts-expect-error a tornWrite handler gets a TornWrite
+  queue.on('tornWrite', (torn: string) => torn);
   // onListenerError hears about the queue's own events too
   const reported: Parameters<NonNullable<PersistentQueueOptions<Job>['onListenerError']>>[1] = 'fatal';
   // A union of event names takes a handler for any of their arguments

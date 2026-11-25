@@ -5,12 +5,13 @@
 import type { Item, Snapshot } from '@mdaemon/process-queue';
 import path from 'node:path';
 import { constants } from 'node:buffer';
-import { CorruptionError, decodeLine, describeValue, encodeRecord } from './codec.js';
-import { closeQuietly, errorCode, type FileSystem } from './fileSystem.js';
-import { FORMAT_VERSION, MAX_ITEM_BYTES, MAX_LINE_BYTES, MAX_STORED_DEPTH } from './format.js';
+import { CorruptionError, decodeLine, describeValue, encodeRecord, fitsInLine } from './codec.js';
+import { closeQuietly, errorCode, ignoreMissing, type FileReader, type FileSystem } from './fileSystem.js';
+import { FORMAT_VERSION, MAX_LINE_BYTES, MAX_STORED_DEPTH } from './format.js';
 import { CHECKPOINT, CHECKPOINT_TEMP } from './layout.js';
 import { LineReader } from './lineReader.js';
-import { nestsWithin } from './records.js';
+import { wait } from './promises.js';
+import { isCount, isObject, nestsWithin, putJson } from './records.js';
 
 /** A checkpoint to write */
 export interface Checkpoint {
@@ -48,8 +49,6 @@ const CHUNK = 1024 * 1024;
 const TRANSIENT_RENAME_ERRORS = new Set(['EPERM', 'EACCES', 'EBUSY']);
 /** Retry delays, about 1.6 seconds in all */
 const RENAME_DELAYS = [10, 20, 40, 80, 160, 320, 500, 500];
-
-const wait = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
 
 /**
  * Encodes a checkpoint in the current format, synchronously, so it holds the snapshot as it is
@@ -91,7 +90,7 @@ export function encodeCheckpoint({ generation, snapshot }: Checkpoint): EncodedC
  * A leftover temp file is removed first, and the new one created exclusively, so a link planted
  * in its place is never written through.
  */
-export async function writeCheckpoint(fs: FileSystem, dir: string, checkpoint: Checkpoint | EncodedCheckpoint, { sleep = wait, abort }: WriteOptions = {}): Promise<void> {
+export async function writeCheckpoint(fs: Pick<FileSystem, 'platform' | 'open' | 'rename' | 'syncDir' | 'unlink'>, dir: string, checkpoint: Checkpoint | EncodedCheckpoint, { sleep = wait, abort }: WriteOptions = {}): Promise<void> {
   const temp = path.join(dir, CHECKPOINT_TEMP);
   const target = path.join(dir, CHECKPOINT);
   const { chunks } = 'chunks' in checkpoint ? checkpoint : encodeCheckpoint(checkpoint);
@@ -118,17 +117,12 @@ export async function writeCheckpoint(fs: FileSystem, dir: string, checkpoint: C
   await syncRename(fs, dir, target);
 }
 
-function ignoreMissing(error: unknown): void {
-  if (errorCode(error) !== 'ENOENT')
-    throw error;
-}
-
 /**
  * Makes a rename durable. Elsewhere that is a sync of the directory. Windows can't open a
  * directory, but NTFS logs metadata changes in order and flushing any file flushes that log, so
  * the renamed file itself is flushed.
  */
-async function syncRename(fs: FileSystem, dir: string, target: string): Promise<void> {
+async function syncRename(fs: Pick<FileSystem, 'platform' | 'open' | 'syncDir'>, dir: string, target: string): Promise<void> {
   if (fs.platform !== 'win32')
     return fs.syncDir(dir);
   const handle = await fs.open(target, 'r+');
@@ -139,7 +133,7 @@ async function syncRename(fs: FileSystem, dir: string, target: string): Promise<
   }
 }
 
-async function renameWithRetry(fs: FileSystem, from: string, to: string, sleep: (ms: number) => Promise<void>): Promise<void> {
+async function renameWithRetry(fs: Pick<FileSystem, 'platform' | 'rename'>, from: string, to: string, sleep: (ms: number) => Promise<void>): Promise<void> {
   for (let attempt = 0; ; attempt++) {
     try {
       await fs.rename(from, to);
@@ -158,7 +152,7 @@ async function renameWithRetry(fs: FileSystem, from: string, to: string, sleep: 
  * CorruptionError for a damaged one (it is only ever renamed into place complete and synced), or
  * one that isn't a regular file, and an Error for one written in a newer format.
  */
-export async function readCheckpoint(fs: FileSystem, dir: string): Promise<StoredCheckpoint | undefined> {
+export async function readCheckpoint(fs: FileReader, dir: string): Promise<StoredCheckpoint | undefined> {
   const file = path.join(dir, CHECKPOINT);
   let reader: LineReader;
   try {
@@ -169,19 +163,37 @@ export async function readCheckpoint(fs: FileSystem, dir: string): Promise<Store
     throw error;
   }
   try {
-    return await readFrom(reader, file);
+    return await readFrom(reader, file, (await startsAsFormat1(fs, file)) ? FORMAT_1_HEADER_BYTES : MAX_LINE_BYTES);
   } finally {
     await closeQuietly(reader);
   }
 }
 
-const isObject = (value: unknown): value is Record<string, unknown> =>
-  typeof value === 'object' && value !== null && !Array.isArray(value);
+/**
+ * The most a format 1 header can be: it holds the whole snapshot, as long as the queue's JSON, up to
+ * the most a string can decode from, a UTF-16 unit taking at most 3 bytes
+ */
+const FORMAT_1_HEADER_BYTES = 3 * constants.MAX_STRING_LENGTH + 10;
+/** How 0.1.0 began its checkpoint's one line: the CRC, then JSON.stringify of { format: 1, ... } */
+const FORMAT_1_START = /^[0-9a-f]{8} \{"format":1,/;
 
-const isCount = (value: unknown): value is number =>
-  typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+/**
+ * Whether the checkpoint begins as 0.1.0 wrote it. Only then is its header read up to
+ * FORMAT_1_HEADER_BYTES: any other header is short, and damage with no newline (a zero-filled file,
+ * say) would otherwise be kept up to that size, about 1.5 GiB, before it was refused.
+ */
+async function startsAsFormat1(fs: FileReader, file: string): Promise<boolean> {
+  const handle = await fs.openRead(file);
+  try {
+    const start = Buffer.alloc(21);
+    const length = await handle.read(start, 0);
+    return FORMAT_1_START.test(start.subarray(0, length).toString('latin1'));
+  } finally {
+    await closeQuietly(handle);
+  }
+}
 
-async function readFrom(reader: LineReader, file: string): Promise<StoredCheckpoint> {
+async function readFrom(reader: LineReader, file: string, headerBytes: number): Promise<StoredCheckpoint> {
   const corrupt = (reason: string, offset?: number) => new CorruptionError(file, reason, offset === undefined ? {} : { offset });
   const next = async (limit: number): Promise<unknown> => {
     const line = await reader.next(limit);
@@ -195,9 +207,7 @@ async function readFrom(reader: LineReader, file: string): Promise<StoredCheckpo
     return decoded.value;
   };
 
-  // In format 1 the header holds the whole snapshot, as long as the queue's JSON, up to the most a
-  // string can decode from: a UTF-16 unit takes at most 3 bytes
-  const header = await next(3 * constants.MAX_STRING_LENGTH + 10);
+  const header = await next(headerBytes);
   if (!isObject(header))
     throw corrupt('the record is not an object');
   const { format, generation } = header;
@@ -214,15 +224,16 @@ async function readFrom(reader: LineReader, file: string): Promise<StoredCheckpo
     snapshot = header.snapshot;
     if (!isObject(snapshot))
       throw corrupt('the snapshot is not an object');
-    // 0.1.0 had no limit on items. Each is refused now, before anything changes, if it is larger
-    // than add allows: format 2 would write it as a record line, and a put or dead record carrying
-    // it later would be longer still, too long to read back. One nested too deeply to measure is
-    // left for recovery, which refuses it.
+    // 0.1.0 had no limit on items. Each is refused now, before anything changes, if a put record
+    // carrying it, with the latest time one can have, wouldn't fit in a line, as a 0.1.0 journal's
+    // would be: format 2 writes it as a shorter line, and a put record carrying it later must be
+    // read back. (A dead record too long is written without its error, shorter than the put.) One
+    // nested too deeply to measure is left for recovery, which refuses it.
     for (const name of LISTS) {
       const list = snapshot[name];
-      const tooLarge = (entry: unknown) => nestsWithin(entry, MAX_STORED_DEPTH) && Buffer.byteLength(JSON.stringify(entry) ?? '') > MAX_ITEM_BYTES;
+      const tooLarge = (entry: unknown) => nestsWithin(entry, MAX_STORED_DEPTH) && !fitsInLine(putJson(JSON.stringify(entry), Number.MAX_SAFE_INTEGER));
       if (Array.isArray(list) && list.some(tooLarge))
-        throw corrupt(`its ${name} holds an entry over ${MAX_ITEM_BYTES} bytes`);
+        throw corrupt(`its ${name} holds an entry too long for a record line, over ${MAX_LINE_BYTES} bytes`);
     }
   } else {
     const { counts } = header;

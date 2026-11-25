@@ -137,3 +137,13 @@ export async function batching(): Promise<void> {
   // Fast: the emails share their fsyncs
   await queue.addMany(batch);
 }
+
+export async function containers(): Promise<PersistentQueue<Email>> {
+  // In a pod whose securityContext has fsGroup: 2000
+  const emails = await PersistentQueue.open<Email>({
+    directory: '/var/lib/app/queue',
+    worker: send,
+    trust: { groups: [2000] },
+  });
+  return emails;
+}

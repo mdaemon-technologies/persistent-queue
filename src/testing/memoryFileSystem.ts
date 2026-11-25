@@ -11,7 +11,7 @@
 //   later datasync makes them durable.
 // - After crash(), every operation fails. restart() returns the disk as the next process sees it.
 import path from 'node:path';
-import { notRegularFile, type FileHandle, type FileStat, type FileSystem, type LinkStat, type OpenFlags, type ReadHandle } from '../internal/fileSystem.js';
+import { DIRECTORY_MODE, FILE_MODE, notRegularFile, type FileHandle, type FileStat, type FileSystem, type LinkStat, type OpenFlags, type ReadHandle } from '../internal/fileSystem.js';
 
 export type OperationName =
   | 'open' | 'write' | 'datasync' | 'truncate' | 'size' | 'close'
@@ -41,11 +41,17 @@ export interface Operation {
   data?: Uint8Array;
 }
 
+/** A write that writes its first `written` bytes, then fails with `error` */
+export interface PartialWrite {
+  error: Error;
+  written: number;
+}
+
 /**
  * What a fault does to an operation: nothing (undefined), fail it with an error, or, for a write,
  * write the first `written` bytes and then fail.
  */
-export type Fault = (operation: Operation) => Error | { error: Error; written: number } | undefined;
+export type Fault = (operation: Operation) => Error | PartialWrite | undefined;
 
 /** A file whose current bytes differ from its synced bytes when the disk crashed */
 export interface UnsyncedFile {
@@ -90,13 +96,13 @@ export function fsError(code: string, syscall: string, file: string): Error {
 export interface Attributes {
   mode: number;
   uid?: number;
+  /** The fake's user's own group, whose id is its uid, by default */
+  gid?: number;
 }
 
 /** What the fake models besides files and directories: a symbolic link, or a FIFO */
 type Special = { kind: 'symlink'; target: string; uid?: number } | { kind: 'fifo' };
 
-const FILE_MODE = 0o600;
-const DIRECTORY_MODE = 0o700;
 const S_IFREG = 0o100000;
 const S_IFLNK = 0o120000;
 const S_IFIFO = 0o10000;
@@ -281,7 +287,7 @@ export class MemoryFileSystem implements FileSystem {
     this.specials.set(path.resolve(entry), { kind: 'fifo' });
   }
 
-  /** Changes a file's or directory's mode (permission bits only) or owner */
+  /** Changes a file's or directory's mode (permission bits and setgid or sticky bits only), owner or group */
   setAttributes(entry: string, change: Partial<Attributes>): void {
     const target = path.resolve(entry);
     const attributes = this.current.files.get(target) ?? this.directories.get(target);
@@ -333,9 +339,7 @@ export class MemoryFileSystem implements FileSystem {
     if (!inode) {
       const created: Inode = { data: EMPTY, synced: EMPTY, mode: FILE_MODE, uid: this.uid };
       inode = created;
-      const create = (namespace: Namespace) => { namespace.files.set(target, created); };
-      create(this.current);
-      this.change(target, create);
+      this.mutate(target, namespace => { namespace.files.set(target, created); });
     } else if (flags === 'w') {
       inode.data = EMPTY;
     }
@@ -351,11 +355,7 @@ export class MemoryFileSystem implements FileSystem {
     if (!inode)
       throw fsError('ENOENT', 'open', target);
     let closed = false;
-    const use = (name: OperationName) => {
-      this.begin({ name, path: target });
-      if (closed)
-        throw fsError('EBADF', name, target);
-    };
+    const use = this.onHandle(target, () => closed);
     return {
       read: async (buffer, position) => {
         use('read');
@@ -381,9 +381,9 @@ export class MemoryFileSystem implements FileSystem {
     this.begin({ name: 'lstat', path: target });
     const special = this.specials.get(target);
     if (special?.kind === 'symlink')
-      return { isDirectory: false, isSymbolicLink: true, mode: S_IFLNK | 0o777, uid: special.uid ?? this.uid ?? 0 };
+      return { isDirectory: false, isSymbolicLink: true, mode: S_IFLNK | 0o777, uid: special.uid ?? this.owner, gid: this.owner };
     if (special)
-      return { isDirectory: false, isSymbolicLink: false, mode: S_IFIFO | FILE_MODE, uid: this.uid ?? 0 };
+      return { isDirectory: false, isSymbolicLink: false, mode: S_IFIFO | FILE_MODE, uid: this.owner, gid: this.owner };
     return { ...this.attributesOf(target, 'lstat'), isSymbolicLink: false };
   }
 
@@ -393,7 +393,7 @@ export class MemoryFileSystem implements FileSystem {
     const attributes = inode ?? directory;
     if (!attributes)
       throw fsError('ENOENT', syscall, target);
-    return { isDirectory: !inode, mode: (inode ? S_IFREG : S_IFDIR) | attributes.mode, uid: attributes.uid ?? this.uid ?? 0 };
+    return { isDirectory: !inode, mode: (inode ? S_IFREG : S_IFDIR) | attributes.mode, uid: attributes.uid ?? this.owner, gid: attributes.gid ?? this.owner };
   }
 
   async realpath(entry: string): Promise<string> {
@@ -427,9 +427,8 @@ export class MemoryFileSystem implements FileSystem {
       missing.unshift(d);
     }
     for (const d of missing) {
-      this.current.dirs.add(d);
       this.directories.set(d, { mode: DIRECTORY_MODE, uid: this.uid });
-      this.change(d, namespace => namespace.dirs.add(d));
+      this.mutate(d, namespace => { namespace.dirs.add(d); });
     }
     return missing[0];
   }
@@ -448,12 +447,10 @@ export class MemoryFileSystem implements FileSystem {
       throw fsError('EISDIR', 'rename', target);
     // A link or FIFO there is replaced, not written through (and, unlike files, not crash-modeled)
     this.specials.delete(target);
-    const move = (namespace: Namespace) => {
+    this.mutate(target, namespace => {
       namespace.files.delete(source);
       namespace.files.set(target, inode);
-    };
-    move(this.current);
-    this.change(target, move);
+    });
   }
 
   async unlink(file: string): Promise<void> {
@@ -465,9 +462,7 @@ export class MemoryFileSystem implements FileSystem {
       throw fsError('EISDIR', 'unlink', target);
     if (!this.current.files.has(target))
       throw fsError('ENOENT', 'unlink', target);
-    const remove = (namespace: Namespace) => { namespace.files.delete(target); };
-    remove(this.current);
-    this.change(target, remove);
+    this.mutate(target, namespace => { namespace.files.delete(target); });
   }
 
   async syncDir(dir: string): Promise<void> {
@@ -483,7 +478,7 @@ export class MemoryFileSystem implements FileSystem {
   // --- Internals ---
 
   /** Counts the operation, and fails it if the disk crashed or a fault says so */
-  private begin(operation: Operation): { error: Error; written: number } | undefined {
+  private begin(operation: Operation): PartialWrite | undefined {
     this.operations++;
     if (this.crashed)
       throw new CrashError(operation.name);
@@ -511,9 +506,25 @@ export class MemoryFileSystem implements FileSystem {
     return isRoot(dir) || this.current.dirs.has(dir);
   }
 
-  /** Records a metadata change to `entry`, durable once its directory is synced */
-  private change(entry: string, apply: (namespace: Namespace) => void): void {
+  /** Makes a metadata change to `entry` now, durable once its directory is synced */
+  private mutate(entry: string, apply: (namespace: Namespace) => void): void {
+    apply(this.current);
     this.pending.push({ dir: path.dirname(entry), apply });
+  }
+
+  /** An open handle's operations: counted and failed as any, and EBADF once it is closed */
+  private onHandle(file: string, isClosed: () => boolean): (name: OperationName, data?: Uint8Array) => PartialWrite | undefined {
+    return (name, data) => {
+      const partial = this.begin({ name, path: file, ...(data && { data }) });
+      if (isClosed())
+        throw fsError('EBADF', name, file);
+      return partial;
+    };
+  }
+
+  /** Who owns what the fake doesn't say: this user, or root on Windows, which has no uid */
+  private get owner(): number {
+    return this.uid ?? 0;
   }
 
   private commit(which: (change: PendingChange) => boolean): void {
@@ -528,12 +539,7 @@ export class MemoryFileSystem implements FileSystem {
   private handle(file: string, inode: Inode, flags: FakeOpenFlags): FakeHandle {
     let closed = false;
     let position = 0;
-    const use = (name: OperationName, data?: Uint8Array) => {
-      const partial = this.begin({ name, path: file, ...(data && { data }) });
-      if (closed)
-        throw fsError('EBADF', name, file);
-      return partial;
-    };
+    const use = this.onHandle(file, () => closed);
     const writeAt = (data: Uint8Array) => {
       const at = flags === 'a' ? inode.data.length : position;
       const end = Math.max(inode.data.length, at + data.length);

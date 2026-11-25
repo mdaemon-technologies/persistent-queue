@@ -314,6 +314,16 @@ const withFakeTimers = async (run: () => Promise<void>) => {
 };
 
 describe('QueueLimits', () => {
+  test('present() is whether an id is queued or in process', () => {
+    const queue = new ProcessQueue<{ id: number }>();
+    const limits = new QueueLimits(queue, { maxSize: 10, overflowStrategy: 'reject', emplace: false });
+    queue.queueItem({ id: 1 });
+    queue.queueItem({ id: 2 });
+    // Newest first, as ProcessQueue queues by default
+    expect(queue.getNextItem()).toEqual({ id: 2 });
+    expect([1, 2, 3].map(id => limits.present(id))).toEqual([true, true, false]);
+  });
+
   test('admits, refuses and evicts as ProcessQueue does', async () => {
     await fc.assert(fc.asyncProperty(config, fc.array(command, { maxLength: 50, size: 'max' }), (cfg, commands) =>
       withFakeTimers(() => compare(commands, side(cfg), side(cfg, (queue, options) => new QueueLimits(queue, options))))), { numRuns: 500 });

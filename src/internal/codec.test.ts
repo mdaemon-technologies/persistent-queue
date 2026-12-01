@@ -109,13 +109,23 @@ describe('describeValue', () => {
 
   // Error messages quote values from damaged files: a deep one must not overflow the stack, nor a
   // long one fill the message
-  test('cuts a long value short, and names the type of one JSON cannot write', () => {
+  test('cuts a long value short', () => {
     expect(describeValue('x'.repeat(1000))).toBe(`"${'x'.repeat(99)}...`);
+  });
+
+  // Node 22 and 24 overflow the stack stringifying it, and Node 26 doesn't: either way, it is short
+  test('describes a value nested 100,000 levels deep briefly, without overflowing the stack', () => {
     let deep: unknown = 0;
     for (let level = 0; level < 100_000; level++)
       deep = [deep];
-    expect(describeValue(deep)).toBe('an array');
+    expect(describeValue(deep)).toMatch(/^(an array|\[{100}\.\.\.)$/);
+  });
+
+  test('names the type of a value JSON cannot write', () => {
+    expect(describeValue([1n])).toBe('an array');
     expect(describeValue({ n: 1n })).toBe('an object');
+    expect(describeValue(1n)).toBe('a bigint');
+    expect(describeValue(() => undefined)).toBe('a function');
   });
 });
 
